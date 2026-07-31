@@ -52,6 +52,11 @@
 - Fixed `datetime.utcnow()` deprecation across all backend code
 - Replaced hardcoded `POSTGRES_PASSWORD` with environment variable reference
 - Fixed test health checks to LLM component availability
+- Added `scripts/setup-db.sh` — idempotent local PostgreSQL bootstrap mirroring docker-compose (role `postgres`, DB `resyntha`)
+- Fixed partial unique index migration (`op.text` → `sa.text`) so dedup constraint applies correctly
+- Fixed worker entrypoint drift — docker-compose and docs now use `arq app.workers.worker.WorkerSettings`
+- Fixed `.env.example` SECRET_KEY that tripped `validate_settings` on first boot
+- Aligned `APP_VERSION` default to 1.0.0; health tests now assert against `settings.APP_VERSION`
 
 ### Version
 - All configuration files aligned to v1.0.0
