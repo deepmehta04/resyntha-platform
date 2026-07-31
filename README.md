@@ -354,9 +354,19 @@ npm run dev
 
 #### Database
 
-```sql
-CREATE DATABASE resyntha;
+Local PostgreSQL (Homebrew, asdf, etc.) does not auto-create the
+`postgres` role or `resyntha` database that the default config expects.
+The setup script bootstraps both idempotently:
+
+```bash
+./scripts/setup-db.sh
 ```
+
+It creates the `postgres` role (login superuser, password `postgres`) and
+the `resyntha` database owned by it, mirroring what `docker-compose.yml`
+provides in containers. Override via `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+and `POSTGRES_DB` env vars if you prefer different values (then update
+`DATABASE_URL` to match).
 
 Then: `alembic upgrade head` from the backend directory.
 

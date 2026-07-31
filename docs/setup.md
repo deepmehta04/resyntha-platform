@@ -38,8 +38,25 @@ cp .env.example .env
 
 ### 3. Database Setup
 
+Local PostgreSQL does not auto-create the `postgres` role or `resyntha`
+database that the default config expects. The setup script bootstraps both
+idempotently:
+
+```bash
+./scripts/setup-db.sh
+```
+
+This mirrors what `docker-compose.yml` provides in containers: it creates
+the `postgres` role (login superuser, password `postgres`) and the
+`resyntha` database owned by it. Override via `POSTGRES_USER`,
+`POSTGRES_PASSWORD`, and `POSTGRES_DB` env vars if you prefer different
+values (then update `DATABASE_URL` to match).
+
+If you would rather provision the database manually:
+
 ```sql
-CREATE DATABASE resyntha;
+CREATE USER postgres WITH PASSWORD 'postgres' SUPERUSER LOGIN;
+CREATE DATABASE resyntha OWNER postgres;
 ```
 
 Then apply migrations:

@@ -45,6 +45,33 @@ Or set `EMBEDDING_MODEL` to an already-available model.
 
 ---
 
+## Database Connection Failure
+
+**Symptom**: Backend startup succeeds but API routes return 500 with `psycopg.OperationalError: role "postgres" does not exist`, or `connection to server at "localhost" ... failed`.
+
+**Cause**: The default `DATABASE_URL` expects a `postgres` role and a `resyntha` database. Local PostgreSQL (Homebrew, asdf, etc.) only creates the OS user as superuser and no `resyntha` database, while `docker-compose.yml` auto-creates both in containers.
+
+**Check**:
+```bash
+psql -U postgres -c '\du'      # role exists?
+psql -U postgres -c '\l'       # database exists?
+```
+
+**Fix**: Run the idempotent bootstrap script:
+```bash
+./scripts/setup-db.sh
+```
+
+Or manually:
+```sql
+CREATE USER postgres WITH PASSWORD 'postgres' SUPERUSER LOGIN;
+CREATE DATABASE resyntha OWNER postgres;
+```
+
+If you used custom credentials, update `DATABASE_URL` in `backend/.env` to match.
+
+---
+
 ## Migration Failure
 
 **Symptom**: `alembic upgrade head` fails with relationship/key errors.

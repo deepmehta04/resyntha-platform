@@ -187,9 +187,6 @@ await enqueue_job("my_job", arg1, arg2)
 
 ```bash
 # Start worker (from backend directory)
-python -m app.workers.worker
-
-# Or use the ARQ CLI
 arq app.workers.worker.WorkerSettings
 ```
 

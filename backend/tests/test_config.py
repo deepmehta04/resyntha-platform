@@ -86,7 +86,7 @@ class TestSettings:
     def test_defaults(self) -> None:
         settings = _settings()
         assert settings.APP_NAME == "resyntha"
-        assert settings.APP_VERSION == "0.1.0"
+        assert settings.APP_VERSION == "1.0.0"
         assert settings.ENVIRONMENT is Environment.DEVELOPMENT
         assert settings.DEBUG is False
         assert settings.LOG_FORMAT == "console"

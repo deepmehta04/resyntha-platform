@@ -134,13 +134,19 @@ The pre-registered `"retrieval"` pipeline: Retrieve → Validate → Persist →
 
 ARQ (Redis-backed) async worker in `app/workers/`:
 
-- **`worker.py`** — `WorkerSettings` with Redis connection, functions list, max retries (4), poll interval
+- **`worker.py`** — `WorkerSettings` with Redis connection and functions list
 - **`retrieval_job.py`** — loads investigation, constructs pipeline context, runs pipeline, records execution
+
+Start the worker (from the `backend` directory):
+
+```bash
+arq app.workers.worker.WorkerSettings
+```
 
 Enqueue from any async context:
 
 ```python
-from app.workers import enqueue_retrieval
+from app.workers.worker import enqueue_retrieval
 await enqueue_retrieval(investigation_id, query, paper_limit)
 ```
 

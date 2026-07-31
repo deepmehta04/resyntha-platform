@@ -7,6 +7,8 @@ Create Date: 2026-07-21 18:00:00.000000
 
 from collections.abc import Sequence
 
+import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "5f1b6d843b28"
@@ -34,7 +36,7 @@ def upgrade() -> None:
         "extracted_knowledge",
         ["paper_id", "execution_id"],
         unique=True,
-        postgresql_where=op.text("execution_id IS NOT NULL"),
+        postgresql_where=sa.text("execution_id IS NOT NULL"),
     )
 
 
@@ -42,5 +44,5 @@ def downgrade() -> None:
     op.drop_index(
         "ix_extracted_knowledge_paper_execution",
         table_name="extracted_knowledge",
-        postgresql_where=op.text("execution_id IS NOT NULL"),
+        postgresql_where=sa.text("execution_id IS NOT NULL"),
     )

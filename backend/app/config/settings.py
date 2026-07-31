@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     # Application
     # ------------------------------------------------------------------
     APP_NAME: str = "resyntha"
-    APP_VERSION: str = "0.1.0"
+    APP_VERSION: str = "1.0.0"
     ENVIRONMENT: Environment = Environment.DEVELOPMENT
     DEBUG: bool = False
     BUILD_TIME: str = BUILD_TIME

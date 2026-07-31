@@ -13,6 +13,7 @@ import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
 
+from app.config.settings import get_settings
 from app.health.models import (
     ComponentHealth,
     HealthResponse,
@@ -30,6 +31,11 @@ def client() -> TestClient:
     return TestClient(app, base_url="http://localhost")
 
 
+@pytest.fixture
+def app_version() -> str:
+    return get_settings().APP_VERSION
+
+
 class TestLiveness:
     def test_returns_alive(self, client: TestClient) -> None:
         resp = client.get("/api/v1/live")
@@ -42,13 +48,13 @@ class TestLiveness:
 
 
 class TestHealth:
-    def test_returns_healthy(self, client: TestClient) -> None:
+    def test_returns_healthy(self, client: TestClient, app_version: str) -> None:
         resp = client.get("/api/v1/health")
         assert resp.status_code == status.HTTP_200_OK
         body = resp.json()
         assert body["status"] == "healthy"
         assert body["application"] == "resyntha"
-        assert body["version"] == "0.1.0"
+        assert body["version"] == app_version
         assert body["environment"] in ("development", "testing", "production")
         assert "uptime" in body
 
@@ -74,12 +80,12 @@ class TestHealth:
 
 
 class TestMetricsInfo:
-    def test_returns_runtime_info(self, client: TestClient) -> None:
+    def test_returns_runtime_info(self, client: TestClient, app_version: str) -> None:
         resp = client.get("/api/v1/metrics/info")
         assert resp.status_code == status.HTTP_200_OK
         body = resp.json()
         assert body["application"] == "resyntha"
-        assert body["version"] == "0.1.0"
+        assert body["version"] == app_version
         assert "git_commit" in body
         assert "build_time" in body
         assert "python_version" in body

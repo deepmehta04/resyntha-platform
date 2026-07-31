@@ -72,7 +72,7 @@ services:
     image: resyntha-backend
     container_name: resyntha-worker
     restart: unless-stopped
-    command: arq app.workers.WorkerSettings
+    command: arq app.workers.worker.WorkerSettings
     env_file:
       - ./backend/.env.docker
     environment:
@@ -84,7 +84,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "pgrep -f 'arq app.workers.WorkerSettings' || exit 1"]
+      test: ["CMD-SHELL", "pgrep -f 'arq app.workers.worker.WorkerSettings' || exit 1"]
       interval: 30s
       timeout: 10s
       start_period: 30s

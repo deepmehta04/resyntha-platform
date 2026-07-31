@@ -15,7 +15,7 @@ services:
       - BUILD_TIME
 
   worker:
-    command: arq app.workers.WorkerSettings --watch app
+    command: arq app.workers.worker.WorkerSettings --watch app
     volumes:
       - ./backend/app:/app/app
 
