@@ -205,6 +205,10 @@ def app() -> FastAPI:
     async def general() -> dict:
         return {"data": "general"}
 
+    @app.post("/api/v1/investigations/retrieve")
+    async def retrieve() -> dict:
+        return {"accepted": True}
+
     @app.get("/api/v1/override")
     @rate_limit("GET", "/api/v1/override", limit=3, window=60)
     async def override_endpoint() -> dict:
@@ -260,6 +264,29 @@ class TestRateLimitMiddleware:
         r1 = int(client.get("/api/v1/general").headers["x-ratelimit-remaining"])
         r2 = int(client.get("/api/v1/general").headers["x-ratelimit-remaining"])
         assert r2 < r1
+
+    def test_policies_have_independent_budgets(self, client: TestClient) -> None:
+        """Unrelated requests must not consume another policy's budget.
+
+        Regression test: the retrieve limit (5/min) used to be shared
+        with the default bucket, so page-load GETs exhausted it before
+        the retrieve POST arrived, yielding a spurious 429.
+        """
+        # Burn the default budget with GETs — must NOT affect /retrieve.
+        for _ in range(10):
+            resp = client.get("/api/v1/general")
+            assert resp.status_code == status.HTTP_200_OK
+
+        # The strict retrieve budget must be untouched (5 allowed).
+        for i in range(5):
+            resp = client.post("/api/v1/investigations/retrieve", json={})
+            assert resp.status_code == status.HTTP_200_OK, (
+                f"retrieve request {i + 1} blocked by shared counter"
+            )
+
+        # ...and the 6th retrieve request is still rate-limited.
+        resp = client.post("/api/v1/investigations/retrieve", json={})
+        assert resp.status_code == status.HTTP_429_TOO_MANY_REQUESTS
 
     def test_disabled_rate_limiting(self) -> None:
         app = FastAPI()

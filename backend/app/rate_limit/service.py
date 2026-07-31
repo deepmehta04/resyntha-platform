@@ -73,8 +73,11 @@ class InMemoryBackend:
 class RedisBackend:
     """Redis-backed sliding-window rate limiter.
 
-    Key format: ``rate_limit:{client_id}:{window_start}``
-    Uses ``INCR`` + ``EXPIRE`` for atomic counting.
+    Key format: ``rate_limit:{client_id}:{policy}:{window_start}``
+    Uses ``INCR`` + ``EXPIRE`` for atomic counting.  The ``policy``
+    component (e.g. ``retrieve``, ``investigation``, ``default``) is
+    supplied by the middleware so each endpoint class counts against
+    its own independent budget per client.
 
     When Redis is unavailable it falls back to an internal
     ``InMemoryBackend`` (created once and reused across calls).

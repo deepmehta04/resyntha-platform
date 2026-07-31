@@ -64,30 +64,37 @@ def _resolve_policy(
     method: str,
     path: str,
     settings: Settings,
-) -> tuple[int, int]:
-    """Return ``(limit, window)`` for the given request.
+) -> tuple[int, int, str]:
+    """Return ``(limit, window, policy_key)`` for the given request.
 
     Checks the override registry first, then falls back to
-    path-based defaults.
+    path-based defaults.  ``policy_key`` namespaces the counter so
+    each endpoint class has its own independent budget — without it,
+    a strict limit (e.g. 5 runs/min) would be exhausted by unrelated
+    requests (page-load GETs) sharing the same per-client counter.
     """
     # Check for explicit per-endpoint override
     override = _override_registry.get((method, path))
     if override is not None:
-        return override["limit"], override["window"]
+        return (
+            override["limit"],
+            override["window"],
+            f"override:{method}:{path}",
+        )
 
     if path in UNLIMITED_PATHS:
-        return 0, 0  # 0 limit = unlimited
+        return 0, 0, "unlimited"  # 0 limit = unlimited
 
     if method == "POST" and path.rstrip("/").endswith("/retrieve"):
-        return settings.RUN_RATE_LIMIT, settings.RATE_LIMIT_WINDOW
+        return settings.RUN_RATE_LIMIT, settings.RATE_LIMIT_WINDOW, "retrieve"
 
     if method == "POST" and path.rstrip("/") == f"{settings.API_V1_PREFIX}/investigations":
-        return settings.INVESTIGATION_RATE_LIMIT, settings.RATE_LIMIT_WINDOW
+        return settings.INVESTIGATION_RATE_LIMIT, settings.RATE_LIMIT_WINDOW, "investigation"
 
     if "/copilot" in path and "/chat" in path:
-        return settings.COPILOT_RATE_LIMIT, settings.RATE_LIMIT_WINDOW
+        return settings.COPILOT_RATE_LIMIT, settings.RATE_LIMIT_WINDOW, "copilot"
 
-    return settings.DEFAULT_RATE_LIMIT, settings.RATE_LIMIT_WINDOW
+    return settings.DEFAULT_RATE_LIMIT, settings.RATE_LIMIT_WINDOW, "default"
 
 
 def _identify_client(scope: Scope) -> str:
@@ -129,7 +136,7 @@ class RateLimitMiddleware:
         method = scope.get("method", "")
         path = scope.get("path", "")
 
-        limit, window = _resolve_policy(method, path, settings)
+        limit, window, policy = _resolve_policy(method, path, settings)
 
         # Unlimited path
         if limit == 0:
@@ -138,7 +145,11 @@ class RateLimitMiddleware:
 
         client_key = _identify_client(scope)
         svc = self._service_instance()
-        result = await svc.check(client_key, limit=limit, window=window)
+        result = await svc.check(
+            f"{client_key}:{policy}",
+            limit=limit,
+            window=window,
+        )
 
         if result.allowed:
             await self._send_with_headers(scope, receive, send, result)
