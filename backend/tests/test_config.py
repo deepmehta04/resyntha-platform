@@ -92,6 +92,37 @@ class TestSettings:
         assert settings.LOG_FORMAT == "console"
         assert settings.LOG_LEVEL == "INFO"
 
+    def test_env_file_is_anchored_to_backend_root(self) -> None:
+        """The .env path must not depend on the process working directory.
+
+        Regression test: ``env_file=".env"`` resolved relative to CWD, so
+        launching uvicorn from the repo root silently skipped backend/.env
+        and left GROQ_API_KEY empty — producing ``Authorization: Bearer ``.
+        """
+        import os
+        from pathlib import Path
+
+        env_file = Settings.model_config["env_file"]
+        assert isinstance(env_file, str)
+        anchored = Path(env_file)
+        assert anchored.is_absolute()
+        assert anchored.name == ".env"
+        assert anchored.parent.name == "backend"
+        # If the dev .env exists, loading must work regardless of CWD.
+        if anchored.exists():
+            old_cwd = os.getcwd()
+            os.chdir(anchored.parent.parent)  # repo root, no .env there
+            try:
+                loaded = Settings(  # type: ignore[call-arg]
+                    SECRET_KEY="test-key-not-empty-1234567890123456",
+                    DATABASE_URL="sqlite:///./test.db",
+                    REDIS_URL="redis://localhost:6379/0",
+                    RATE_LIMIT_BACKEND="memory",
+                )
+                assert len(loaded.GROQ_API_KEY) > 0
+            finally:
+                os.chdir(old_cwd)
+
     def test_environment_coercion_from_string(self) -> None:
         settings = _settings(ENVIRONMENT="production")
         assert settings.ENVIRONMENT is Environment.PRODUCTION

@@ -12,6 +12,7 @@ FastAPI dependency injection.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +22,11 @@ from app.config.environments import Environment
 from app.observability.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Backend package root — used to anchor the .env path so settings load
+# identically regardless of the process working directory (e.g. running
+# uvicorn from the repo root instead of backend/).
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -165,7 +171,7 @@ class Settings(BaseSettings):
     METRICS_SUBSYSTEM: str = "backend"
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_BACKEND_ROOT / ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
