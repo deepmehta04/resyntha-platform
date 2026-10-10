@@ -97,4 +97,24 @@ describe("ExecutionStageCard", () => {
     });
     expect(screen.getByText("retrieval")).toBeInTheDocument();
   });
+
+  it("renders partial_success state without crashing", () => {
+    renderCard({
+      ...BASE_STAGE,
+      status: "partial_success",
+      error_message: "2 of 10 papers failed validation",
+    });
+    expect(screen.getByText("retrieval")).toBeInTheDocument();
+    expect(
+      screen.getByText("2 of 10 papers failed validation"),
+    ).toBeInTheDocument();
+  });
+
+  it("renders an unknown status with a fallback instead of crashing", () => {
+    renderCard({
+      ...BASE_STAGE,
+      status: "unexpected" as ExecutionStage["status"],
+    });
+    expect(screen.getByText("retrieval")).toBeInTheDocument();
+  });
 });

@@ -79,6 +79,19 @@ class PipelineRegistry:
             stage_recorder=stage_recorder,
         )
 
+    def stage_names(self, name: str) -> list[str]:
+        """Return the ordered stage names for a registered pipeline.
+
+        Lets callers reason about pipeline completeness (e.g. crash
+        reconciliation) without having to instantiate the stages, which
+        requires their runtime service dependencies.
+        """
+        plugin_classes = self._pipelines.get(name)
+        if plugin_classes is None:
+            msg = f"Pipeline '{name}' is not registered"
+            raise KeyError(msg)
+        return [cls._name for cls in plugin_classes]
+
 
 # Module-level singleton, pre-loaded with the retrieval pipeline.
 registry = PipelineRegistry()

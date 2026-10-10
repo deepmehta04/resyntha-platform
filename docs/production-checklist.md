@@ -50,8 +50,8 @@ Review and adjust:
 - [ ] All backend tests pass: `python -m pytest --cov=app`
 - [ ] All frontend tests pass: `npx vitest run --coverage`
 - [ ] Coverage meets threshold (configure `fail_under` in `pyproject.toml`)
-- [ ] Health endpoints verified: `/health`, `/live`, `/ready`
-- [ ] Metrics endpoint verified: `/metrics`
+- [ ] Health endpoints verified: `/api/v1/health`, `/api/v1/live`, `/api/v1/ready`
+- [ ] Metrics endpoint verified: `/api/v1/metrics`
 - [ ] Rate limiting confirmed working (rapid requests return 429)
 - [ ] CORS confirmed working (frontend can reach backend)
 
@@ -96,8 +96,8 @@ Review and adjust:
 - [ ] Request logging active (all requests logged with duration, status, method, path)
 - [ ] Metrics endpoint accessible and returns valid Prometheus data
 - [ ] Health checks configured for load balancer / orchestration:
-  - `/live` — liveness probe
-  - `/ready` — readiness probe
+  - `/api/v1/live` — liveness probe
+  - `/api/v1/ready` — readiness probe
 - [ ] Cache monitoring: verify cache hit rates (if Redis available)
 - [ ] Rate limit monitoring: verify rate limit counter behavior
 
@@ -127,7 +127,7 @@ Review and adjust:
 
 ## Monitoring (Post-Deployment)
 
-- [ ] Verify `/health` returns all components healthy
+- [ ] Verify `/api/v1/ready` reports all components healthy (`database`, `redis`, `llm`, `embedding`, `worker`)
 - [ ] Verify API responses are not degraded (latency, error rate)
 - [ ] Verify frontend loads and communicates with backend
 - [ ] Verify copilot chat works and returns citations

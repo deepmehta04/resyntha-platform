@@ -7,23 +7,16 @@ All endpoints are prefixed with `/api/v1` (configurable via `API_V1_PREFIX`). In
 ## Health
 
 ### GET `/health`
-Full system health check. Returns status of all components.
+Full system health check. Reports the application's own status.
 
 **Response `200`**
 ```json
 {
-  "status": "healthy",
+  "application": "resyntha",
   "version": "1.0.0",
   "environment": "development",
-  "checks": {
-    "database": {"status": "healthy", "latency_ms": 2.3},
-    "redis": {"status": "healthy", "latency_ms": 1.1},
-    "llm": {"status": "healthy"},
-    "embeddings": {"status": "healthy", "dimension": 384},
-    "worker": {"status": "available"}
-  },
-  "build_time": "2026-07-10T12:00:00Z",
-  "git_commit": "abc1234"
+  "uptime": "47m 52s",
+  "status": "healthy"
 }
 ```
 
@@ -40,12 +33,27 @@ Kubernetes-style readiness probe. Checks that all dependencies are reachable.
 
 **Response `200`**
 ```json
-{"status": "ready"}
+{
+  "status": "ready",
+  "components": {
+    "database": {"status": "healthy", "reason": null},
+    "redis": {"status": "healthy", "reason": null},
+    "llm": {"status": "configured", "reason": null},
+    "embedding": {"status": "healthy", "reason": null},
+    "worker": {"status": "healthy", "reason": null}
+  }
+}
 ```
 
 **Response `503`** — one or more dependencies unreachable
 ```json
-{"status": "not_ready", "checks": {"database": {"status": "unhealthy", "error": "connection refused"}}}
+{
+  "status": "not_ready",
+  "components": {
+    "database": {"status": "healthy", "reason": null},
+    "redis": {"status": "unhealthy", "reason": "redis ping failed"}
+  }
+}
 ```
 
 ### GET `/metrics/info`
@@ -57,23 +65,24 @@ Build metadata.
   "application": "resyntha",
   "version": "1.0.0",
   "environment": "development",
-  "git_commit": "abc1234",
-  "build_time": "2026-07-10T12:00:00Z",
-  "python_version": "3.12.4"
+  "git_commit": "ddb9b68",
+  "build_time": "2026-10-09T13:19:41.462301+00:00",
+  "python_version": "3.14.3",
+  "debug": false
 }
 ```
 
 ### GET `/metrics`
-Prometheus-compatible metrics in exposition format.
+Prometheus-compatible metrics in exposition format. Labels are `endpoint`, `method`, `status`; histogram buckets start at `le="0.01"`.
 
 **Response `200`** — Content-Type: `text/plain; version=0.0.4`
 ```
 # HELP resyntha_backend_http_requests_total Total HTTP requests
 # TYPE resyntha_backend_http_requests_total counter
-resyntha_backend_http_requests_total{method="GET",path="/api/v1/health",status="200"} 42.0
+resyntha_backend_http_requests_total{endpoint="/api/v1/live",method="GET",status="200"} 1
 # HELP resyntha_backend_http_request_duration_seconds HTTP request duration
 # TYPE resyntha_backend_http_request_duration_seconds histogram
-resyntha_backend_http_request_duration_seconds_bucket{method="GET",path="/api/v1/health",le="0.005"} 40.0
+resyntha_backend_http_request_duration_seconds_bucket{endpoint="/api/v1/live",le="0.01",method="GET"} 1
 ...
 ```
 
@@ -99,32 +108,37 @@ Create a research investigation.
   "id": "uuid",
   "title": "LLM Agents for Code Generation",
   "topic": "Large language model agents for automated code generation",
-  "status": "draft",
-  "created_at": "2026-07-10T12:00:00Z"
+  "status": "created",
+  "paper_limit": 15,
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:38:53.241387+05:30",
+  "metadata": {}
 }
 ```
+
+> Use the trailing-slash URL `POST /investigations/` — a POST to `/investigations` returns `307`.
 
 ### GET `/investigations`
 List all investigations.
 
-**Query params**: `page` (default 1), `per_page` (default 20)
+**Query params**: `skip` (default 0), `limit` (default 100)
 
-**Response `200`**
+> **Note**: the collection route is registered at `/investigations/` (with trailing slash). Requests without it — `POST` or `GET` `/investigations` — return `307` and must follow the redirect to the slash-suffixed path.
+
+**Response `200`** — a bare JSON array (no envelope)
 ```json
-{
-  "items": [
-    {
-      "id": "uuid",
-      "title": "LLM Agents for Code Generation",
-      "status": "completed",
-      "paper_count": 15,
-      "created_at": "2026-07-10T12:00:00Z"
-    }
-  ],
-  "total": 1,
-  "page": 1,
-  "per_page": 20
-}
+[
+  {
+    "id": "uuid",
+    "title": "LLM Agents for Code Generation",
+    "topic": "Large language model agents for automated code generation",
+    "status": "created",
+    "paper_limit": 15,
+    "created_at": "2026-08-08T16:38:53.241387+05:30",
+    "updated_at": "2026-08-08T16:38:53.241387+05:30",
+    "metadata": {}
+  }
+]
 ```
 
 ### GET `/investigations/{investigation_id}`
@@ -138,11 +152,13 @@ Get investigation details.
   "topic": "Large language model agents for automated code generation",
   "status": "completed",
   "paper_limit": 15,
-  "paper_count": 15,
-  "created_at": "2026-07-10T12:00:00Z",
-  "updated_at": "2026-07-10T14:00:00Z"
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:38:53.241387+05:30",
+  "metadata": {}
 }
 ```
+
+> `InvestigationResponse` has no `paper_count` — the paper count is the length of `GET /investigations/{id}/papers`.
 
 **Errors**: `404` — investigation not found
 
@@ -160,10 +176,11 @@ Get investigation timeline events.
 ```json
 [
   {
-    "id": "uuid",
-    "event_type": "pipeline_completed",
-    "description": "Retrieval pipeline completed successfully",
-    "timestamp": "2026-07-10T13:00:00Z"
+    "stage": "retrieving",
+    "status": "running",
+    "message": "Querying Semantic Scholar...",
+    "execution_id": "uuid",
+    "created_at": "2026-08-08T16:38:53.241387+05:30"
   }
 ]
 ```
@@ -183,44 +200,46 @@ Trigger a retrieval pipeline execution. Runs asynchronously via ARQ worker.
 }
 ```
 
+> `paper_limit` (1–100, default 10) is passed to **each** configured provider (`semantic_scholar`, `arxiv`, `openalex`), not applied as a global cap. The number of persisted papers can therefore exceed `paper_limit` before/after de-duplication. Likewise, an investigation's `paper_limit` field is the default passed to retrieval, not a hard maximum on stored papers.
 **Response `202`**
 ```json
 {
   "execution_id": "uuid",
   "status": "pending",
-  "message": "Pipeline enqueued"
+  "message": null,
+  "queue_position": 1
 }
 ```
+(`message`/`queue_position` are null unless the pipeline was already running for this investigation.)
 
-**Errors**: `404` — investigation not found
+**Errors**: `404` — investigation not found · `422` — missing/invalid `query` · `503` — enqueue failed (Redis/worker unavailable)
 
 ### GET `/investigations/{investigation_id}/papers`
 List retrieved papers for an investigation.
 
-**Query params**: `page` (default 1), `per_page` (default 20)
+**Query params**: none
 
-**Response `200`**
+**Response `200`** — a bare JSON array (no pagination, no envelope)
 ```json
-{
-  "items": [
-    {
-      "id": "uuid",
-      "title": "A Paper Title",
-      "authors": ["Author A", "Author B"],
-      "year": 2025,
-      "venue": "Conference Name",
-      "doi": "10.1234/example",
-      "citation_count": 42,
-      "source": "semantic_scholar",
-      "status": "valid",
-      "score": 85.5
-    }
-  ],
-  "total": 15,
-  "page": 1,
-  "per_page": 20
-}
+[
+  {
+    "id": "uuid",
+    "title": "A Paper Title",
+    "abstract": "…",
+    "authors": ["Author A", "Author B"],
+    "year": 2025,
+    "venue": "Conference Name",
+    "doi": "10.1234/example",
+    "citation_count": 42,
+    "url": "https://…",
+    "source": "semantic_scholar",
+    "score": 85.5,
+    "created_at": "2026-08-08T16:38:53.241387+05:30",
+    "updated_at": "2026-08-08T16:38:53.241387+05:30"
+  }
+]
 ```
+> There is no `status` field on a paper; `score` is the investigation-specific relevance score.
 
 **Errors**: `404` — investigation not found
 
@@ -234,38 +253,47 @@ Create a new execution for an investigation (manual trigger).
 **Request**
 ```json
 {
-  "pipeline_name": "retrieval"
+  "trigger": "manual",
+  "created_by": "user"
 }
 ```
+(`trigger` is required; `created_by` is optional.)
 
 **Response `201`**
 ```json
 {
   "id": "uuid",
   "investigation_id": "uuid",
-  "pipeline_name": "retrieval",
   "status": "pending",
-  "created_at": "2026-07-10T12:00:00Z"
+  "trigger": "manual",
+  "created_by": "user",
+  "started_at": null,
+  "completed_at": null,
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:38:53.241387+05:30",
+  "metadata": {}
 }
 ```
 
 ### GET `/investigations/{investigation_id}/executions`
 List executions for an investigation.
 
-**Response `200`**
+**Response `200`** — a bare JSON array (no envelope)
 ```json
-{
-  "items": [
-    {
-      "id": "uuid",
-      "pipeline_name": "retrieval",
-      "status": "completed",
-      "created_at": "2026-07-10T12:00:00Z",
-      "completed_at": "2026-07-10T12:05:00Z"
-    }
-  ],
-  "total": 1
-}
+[
+  {
+    "id": "uuid",
+    "investigation_id": "uuid",
+    "status": "completed",
+    "trigger": "retrieve",
+    "created_by": null,
+    "started_at": "2026-08-08T16:38:53.241387+05:30",
+    "completed_at": "2026-08-08T16:40:00.000000+05:30",
+    "created_at": "2026-08-08T16:38:53.241387+05:30",
+    "updated_at": "2026-08-08T16:40:00.000000+05:30",
+    "metadata": {}
+  }
+]
 ```
 
 ### GET `/executions/{execution_id}`
@@ -276,13 +304,18 @@ Get execution details.
 {
   "id": "uuid",
   "investigation_id": "uuid",
-  "pipeline_name": "retrieval",
   "status": "completed",
-  "result": "success",
-  "created_at": "2026-07-10T12:00:00Z",
-  "completed_at": "2026-07-10T12:05:00Z"
+  "trigger": "retrieve",
+  "created_by": null,
+  "started_at": "2026-08-08T16:38:53.241387+05:30",
+  "completed_at": "2026-08-08T16:40:00.000000+05:30",
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:40:00.000000+05:30",
+  "metadata": {}
 }
 ```
+
+> There is no `pipeline_name` or `result` field. `status` is one of `pending`, `running`, `failed`, `completed`, `cancelled`.
 
 **Errors**: `404` — execution not found
 
@@ -305,15 +338,20 @@ List stage attempts for an execution.
 ```json
 [
   {
-    "stage_id": "retrieve",
+    "id": "uuid",
+    "execution_id": "uuid",
+    "stage_name": "retrieve",
     "status": "completed",
-    "duration_ms": 3200,
-    "error": null,
     "attempt": 1,
-    "timestamp": "2026-07-10T12:00:00Z"
+    "started_at": "2026-08-08T16:38:53.241387+05:30",
+    "completed_at": "2026-08-08T16:38:56.000000+05:30",
+    "duration_ms": 3200,
+    "error_message": null,
+    "created_at": "2026-08-08T16:38:53.241387+05:30"
   }
 ]
 ```
+> `status` is one of `pending`, `running`, `completed`, `partial_success`, `failed`, `skipped`; `attempt` is the retry attempt number.
 
 ---
 
@@ -325,40 +363,47 @@ Create an artifact.
 **Request**
 ```json
 {
-  "type": "knowledge_package",
+  "artifact_type": "knowledge_package",
+  "version": 1,
   "payload": {}
 }
 ```
+(`artifact_type` is required and must be a known `ArtifactType`; `execution_id` is optional.)
 
 **Response `201`**
 ```json
 {
   "id": "uuid",
   "investigation_id": "uuid",
-  "type": "knowledge_package",
-  "status": "pending",
+  "execution_id": "uuid",
+  "artifact_type": "knowledge_package",
   "version": 1,
-  "created_at": "2026-07-10T12:00:00Z"
+  "status": "pending",
+  "payload": {},
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:38:53.241387+05:30"
 }
 ```
+> The request/response field is `artifact_type`, not `type`.
 
 ### GET `/investigations/{investigation_id}/artifacts`
 List artifacts for an investigation.
 
-**Response `200`**
+**Response `200`** — a bare JSON array (no envelope)
 ```json
-{
-  "items": [
-    {
-      "id": "uuid",
-      "type": "knowledge_package",
-      "status": "ready",
-      "version": 1,
-      "created_at": "2026-07-10T12:00:00Z"
-    }
-  ],
-  "total": 5
-}
+[
+  {
+    "id": "uuid",
+    "investigation_id": "uuid",
+    "execution_id": "uuid",
+    "artifact_type": "knowledge_package",
+    "version": 1,
+    "status": "ready",
+    "payload": {},
+    "created_at": "2026-08-08T16:38:53.241387+05:30",
+    "updated_at": "2026-08-08T16:38:53.241387+05:30"
+  }
+]
 ```
 
 ### GET `/artifacts/{artifact_id}`
@@ -369,12 +414,13 @@ Get single artifact with payload.
 {
   "id": "uuid",
   "investigation_id": "uuid",
-  "type": "knowledge_package",
-  "status": "ready",
+  "execution_id": "uuid",
+  "artifact_type": "knowledge_package",
   "version": 1,
+  "status": "ready",
   "payload": {},
-  "created_at": "2026-07-10T12:00:00Z",
-  "updated_at": "2026-07-10T12:05:00Z"
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:40:00.000000+05:30"
 }
 ```
 
@@ -400,27 +446,26 @@ Update artifact status or payload.
 ### GET `/investigations/{investigation_id}/copilot/messages`
 List copilot conversation messages.
 
-**Response `200`**
+**Response `200`** — a bare JSON array (no envelope)
 ```json
-{
-  "messages": [
-    {
-      "id": "uuid",
-      "role": "user",
-      "content": "What methodologies are used?",
-      "created_at": "2026-07-10T12:00:00Z"
-    },
-    {
-      "id": "uuid",
-      "role": "assistant",
-      "content": "Based on the papers...",
-      "citations": [{"paper_title": "...", "relevance": "..."}],
-      "confidence": 0.85,
-      "suggested_questions": ["..."],
-      "created_at": "2026-07-10T12:01:00Z"
-    }
-  ]
-}
+[
+  {
+    "id": "uuid",
+    "role": "user",
+    "content": "What methodologies are used?",
+    "sources": [],
+    "suggested_questions": [],
+    "created_at": "2026-08-08T16:38:53.241387+05:30"
+  },
+  {
+    "id": "uuid",
+    "role": "assistant",
+    "content": "Based on the papers...",
+    "sources": [{"paper_id": "uuid", "title": "...", "excerpt": "..."}],
+    "suggested_questions": ["What are the key limitations?"],
+    "created_at": "2026-08-08T16:39:10.000000+05:30"
+  }
+]
 ```
 
 ### POST `/investigations/{investigation_id}/copilot/chat`
@@ -480,6 +525,8 @@ data: {"type": "error", "message": "Failed to retrieve investigation context."}
 ---
 
 ## Intelligence
+
+> The endpoints below are the core intelligence surface. Additional institution endpoints exist (`/institution-profiles`, `/institutions/ranking`, `/institutions/trends`, `/institutions/filter`, `/institutions/compare-v2`, etc.) — see `/api/v1/docs` for the complete, always-current list.
 
 ### GET `/investigations/{investigation_id}/landscape`
 Research landscape data.
@@ -557,13 +604,31 @@ Create a note.
 **Request**
 ```json
 {
+  "title": "Key finding",
   "content": "Interesting finding about...",
+  "tags": ["methodology"],
   "source_type": "paper",
-  "source_id": "uuid"
+  "source_id": "uuid",
+  "source_context": "Discussion section"
 }
 ```
+(`title` and `content` are required; the source/tag fields are optional.)
 
 **Response `201`**
+```json
+{
+  "id": "uuid",
+  "investigation_id": "uuid",
+  "title": "Key finding",
+  "content": "Interesting finding about...",
+  "tags": ["methodology"],
+  "source_type": "paper",
+  "source_id": "uuid",
+  "source_context": "Discussion section",
+  "created_at": "2026-08-08T16:38:53.241387+05:30",
+  "updated_at": "2026-08-08T16:38:53.241387+05:30"
+}
+```
 
 ### GET `/investigations/{investigation_id}/notes/search`
 Search notes.
@@ -605,12 +670,24 @@ Add a link to a note.
 **Request**
 ```json
 {
-  "target_note_id": "uuid",
-  "relationship": "related"
+  "target_type": "note",
+  "target_id": "uuid",
+  "label": "related"
 }
 ```
+(`target_type` and `target_id` are required; `label` is optional.)
 
 **Response `201`**
+```json
+{
+  "id": "uuid",
+  "note_id": "uuid",
+  "target_type": "note",
+  "target_id": "uuid",
+  "label": "related",
+  "created_at": "2026-08-08T16:38:53.241387+05:30"
+}
+```
 
 ### DELETE `/links/{link_id}`
 Delete a note link.
@@ -707,7 +784,10 @@ Get reading status for a paper.
 **Response `200`**
 ```json
 {
-  "status": "unread"
+  "investigation_id": "uuid",
+  "paper_id": "uuid",
+  "status": "unread",
+  "updated_at": "2026-08-08T16:38:53.241387+05:30"
 }
 ```
 
@@ -721,12 +801,15 @@ Set reading status.
 }
 ```
 
-**Values**: `unread`, `reading`, `read`
+**Values**: `unread`, `reading`, `completed`, `skipped`
 
 **Response `200`**
 ```json
 {
-  "status": "reading"
+  "investigation_id": "uuid",
+  "paper_id": "uuid",
+  "status": "reading",
+  "updated_at": "2026-08-08T16:39:00.000000+05:30"
 }
 ```
 

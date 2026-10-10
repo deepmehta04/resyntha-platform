@@ -34,8 +34,10 @@ export interface AppEnv {
 
 export const env: AppEnv = {
   apiUrl:
-    read("VITE_API_URL", "http://localhost:8000/api/v1") ??
-    "http://localhost:8000/api/v1",
+    read("VITE_API_URL") ||
+    ((import.meta as ImportMeta).env?.MODE === "production"
+      ? "PENDING_BACKEND_URL"
+      : "http://localhost:8000/api/v1"),
   isTest: Boolean(isTest && (import.meta as ImportMeta).env?.MODE === "test"),
   isDev: (import.meta as ImportMeta).env?.MODE !== "production",
   isProd: (import.meta as ImportMeta).env?.MODE === "production",

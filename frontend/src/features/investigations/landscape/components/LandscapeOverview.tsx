@@ -20,10 +20,17 @@ const METRICS: {
 ];
 
 export function LandscapeOverview({ data }: LandscapeOverviewProps) {
+  const years = data.years_covered ?? [];
+  const yearsLabel =
+    years.length === 0
+      ? "no dated papers"
+      : years.length === 1
+        ? `${years[0]}`
+        : `${years[0]}–${years[years.length - 1]}`;
   return (
     <div>
       <p className="mb-4 text-sm text-text-muted">
-        Analysis covering <strong>{data.years_covered}</strong>
+        Analysis covering <strong>{yearsLabel}</strong>
       </p>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         {METRICS.map(({ key, label, icon: Icon }) => (

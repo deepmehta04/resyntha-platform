@@ -8,4 +8,9 @@ class CreateInvestigationRequest(BaseModel):
 
     title: str = Field(..., min_length=1, max_length=255)
     topic: str = Field(..., min_length=1)
-    paper_limit: int = Field(default=10, ge=1, le=100)
+    paper_limit: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="The maximum total number of unique papers selected across all configured providers for one investigation."
+    )

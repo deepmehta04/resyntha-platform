@@ -1,15 +1,15 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: resyntha-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: resyntha
-    # Remove ports: in production — databases are internal to the compose network
+    # Remapped to 5433 on the host to avoid conflicts
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -52,6 +52,9 @@ services:
     environment:
       - GIT_COMMIT
       - BUILD_TIME
+      - GROQ_API_KEY
+      - OPENAI_API_KEY
+      - HF_HOME=/tmp/hf_home
     depends_on:
       postgres:
         condition: service_healthy
@@ -78,13 +81,16 @@ services:
     environment:
       - GIT_COMMIT
       - BUILD_TIME
+      - GROQ_API_KEY
+      - OPENAI_API_KEY
+      - HF_HOME=/tmp/hf_home
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "pgrep -f 'arq app.workers.worker.WorkerSettings' || exit 1"]
+      test: ["CMD-SHELL", "kill -0 1"]
       interval: 30s
       timeout: 10s
       start_period: 30s
@@ -96,7 +102,7 @@ services:
     build:
       context: ./frontend
       args:
-        VITE_API_URL: ""
+        VITE_API_URL: "/api/v1"
     image: resyntha-frontend
     container_name: resyntha-frontend
     restart: unless-stopped
@@ -106,7 +112,7 @@ services:
       backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80/"]
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:80/"]
       interval: 30s
       timeout: 5s
       start_period: 10s

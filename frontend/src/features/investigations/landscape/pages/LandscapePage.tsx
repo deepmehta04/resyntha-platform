@@ -82,7 +82,9 @@ export function LandscapePage() {
     data.methodologies && data.methodologies.length > 0;
   const hasTechnologies = data.technologies && data.technologies.length > 0;
   const hasDatasets = data.datasets && data.datasets.length > 0;
-  const hasTemporal = data.temporal_trends && data.temporal_trends.length > 0;
+  const hasTemporal =
+    !!data.temporal &&
+    Object.keys(data.temporal.papers_per_year ?? {}).length > 0;
   const hasCollaborations =
     data.collaborations &&
     ((data.collaborations.institution_collaborations?.length ?? 0) > 0 ||
@@ -150,12 +152,12 @@ export function LandscapePage() {
       )}
 
       {/* Temporal Trends */}
-      {hasTemporal && (
+      {hasTemporal && data.temporal && (
         <SectionCard
           title="Temporal Trends"
           icon={<BarChart3 className="h-4 w-4" />}
         >
-          <TemporalTimeline trends={data.temporal_trends} />
+          <TemporalTimeline temporal={data.temporal} />
         </SectionCard>
       )}
 

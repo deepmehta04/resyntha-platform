@@ -37,12 +37,12 @@ app/
 ├── plugins/                   # Plugin system — registry + per-stage wrappers
 ├── workers/                   # ARQ worker config + retrieval job
 ├── workflows/                 # Pre-registered pipeline definitions
-└── modules/                   # 15 domain modules
+└── modules/                   # 16 domain modules
     ├── investigation/         # Investigation CRUD, timeline, status machine
     ├── retrieval/             # Provider coordinator, merger, resolver, ranking
     ├── paper/                 # Paper + PaperSource + InvestigationPaper persistence
     ├── validation/            # 8 validators + composite scoring
-    ├── extraction/            # LLM-powered knowledge extraction (11 fields)
+    ├── extraction/            # LLM-powered knowledge extraction (18 fields)
     ├── analysis/              # Cross-paper clustering + keyword extraction + statistics
     ├── gap_detection/         # 6 rule-based gap detectors
     ├── intelligence/          # Research Graph, landscape analyzers, presentation
@@ -126,7 +126,7 @@ Generic stage-based executor in `app/pipeline/`:
 - `PipelineResult` — `SUCCESS | PARTIAL_SUCCESS | FAILED | SKIPPED | RETRY`
 - `StageRecorder` — persists lifecycle events to DB
 
-The pre-registered `"retrieval"` pipeline: Retrieve → Validate → Persist → Extract → Analyze → GapDetection → Artifact → Timeline.
+The pre-registered `"retrieval"` pipeline: Retrieve → Validate → Persist → Extract → Analyze → Intelligence → GapDetection → Artifact → Timeline.
 
 ---
 
@@ -147,7 +147,7 @@ Enqueue from any async context:
 
 ```python
 from app.workers.worker import enqueue_retrieval
-await enqueue_retrieval(investigation_id, query, paper_limit)
+await enqueue_retrieval(execution_id, investigation_id, query, paper_limit)
 ```
 
 ---
@@ -160,8 +160,8 @@ await enqueue_retrieval(investigation_id, query, paper_limit)
 cd backend
 python -m pytest --cov=app --cov-report=term
 python -m pytest tests/test_security.py -v  # security suite (34 tests)
-python -m pytest tests/test_config.py -v    # config suite (43 tests)
-python -m pytest -k "not postgresql"        # skip DB-dependent tests
+python -m pytest tests/test_config.py -v    # config suite (44 tests)
+python -m pytest tests/test_security.py tests/test_config.py  # focused sub-suites
 ```
 
 ---
@@ -170,9 +170,9 @@ python -m pytest -k "not postgresql"        # skip DB-dependent tests
 
 See [docs/production-checklist.md](../docs/production-checklist.md) for the full checklist. Key items:
 
-- Set `ENVIRONMENT=production` — forces PostgreSQL, blocks wildcard CORS, enables security
+- Set `ENVIRONMENT=production` — enforces non-empty `SECRET_KEY`/`REDIS_URL`, blocks wildcard CORS, and rejects `TRUSTED_HOSTS=*`
 - Set `REDIS_URL` — production cache + rate limiting requires Redis
 - Set `SECRET_KEY` — minimum 32 characters
 - Configure `TRUSTED_HOSTS` and `CORS_ORIGINS`
 - Run `alembic upgrade head` before serving
-- Verify `/health`, `/live`, `/ready`, `/metrics`
+- Verify `/api/v1/health`, `/api/v1/live`, `/api/v1/ready`, `/api/v1/metrics`

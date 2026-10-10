@@ -62,6 +62,24 @@ class ExecutionStageRepository:
         """Return a stage by primary key, or ``None``."""
         return self._session.get(ExecutionStage, stage_id)
 
+    def get_latest_stage(
+        self,
+        execution_id: uuid.UUID,
+        stage_name: str,
+    ) -> ExecutionStage | None:
+        """Return the most recent stage row for the given execution and stage
+        name (any status), or ``None``."""
+        stmt = (
+            select(ExecutionStage)
+            .where(
+                ExecutionStage.execution_id == execution_id,
+                ExecutionStage.stage_name == stage_name,
+            )
+            .order_by(ExecutionStage.created_at.desc())
+            .limit(1)
+        )
+        return self._session.scalar(stmt)
+
     def get_active_stage(
         self,
         execution_id: uuid.UUID,

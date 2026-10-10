@@ -49,9 +49,6 @@ python -m pytest --cov=app --cov-report=term
 # Specific test file
 python -m pytest tests/test_security.py -v
 
-# Skip PostgreSQL-dependent tests
-python -m pytest -k "not postgresql"
-
 # Run with warnings
 python -m pytest -W ignore::DeprecationWarning
 ```
@@ -175,12 +172,12 @@ Migration conventions:
 ### Adding a Job
 
 1. Create the job function in `app/workers/<name>_job.py`
-2. Add it to the `FUNCTIONS` list in `app/workers/worker.py`
+2. Add it to the `functions` list (lowercase) on `WorkerSettings` in `app/workers/worker.py`
 3. Enqueue from async context:
 
 ```python
-from app.workers.worker import enqueue_job
-await enqueue_job("my_job", arg1, arg2)
+from app.workers.worker import enqueue_retrieval
+await enqueue_retrieval(execution_id, investigation_id, query, paper_limit)
 ```
 
 ### Running the Worker

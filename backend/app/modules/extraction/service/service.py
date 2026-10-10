@@ -14,6 +14,8 @@ from collections import Counter
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
+
 from app.core.llm import (
     BaseLLMProvider,
     LLMAPIError,
@@ -103,9 +105,22 @@ class ExtractionService:
         knowledge: list[ExtractedKnowledge] = []
         failures: list[ExtractionFailure] = []
 
-        semaphore = asyncio.Semaphore(5)
+        # Idempotency across retries: an ARQ retry reuses the same
+        # ``execution_id``, so any knowledge already persisted for this
+        # execution must be neither re-charged (LLM call) nor re-inserted.
+        existing_by_paper: dict[uuid.UUID, ExtractedKnowledge] = {}
+        if execution_id is not None:
+            existing_by_paper = {
+                record.paper_id: record
+                for record in self._repository.list_by_execution(execution_id)
+            }
+
+        settings = get_settings()
+        semaphore = asyncio.Semaphore(settings.LLM_EXTRACTION_CONCURRENCY)
 
         async def extract_one(paper):
+            if paper.id in existing_by_paper:
+                return existing_by_paper[paper.id]
             async with semaphore:
                 try:
                     result = await self._extract_single(
@@ -136,6 +151,19 @@ class ExtractionService:
                 failures.append(result)
             else:
                 knowledge.append(result)
+
+        # Persist newly extracted knowledge.  Writes are deliberately kept
+        # out of the concurrent LLM phase above so a failed write can never
+        # leave the shared session in a pending-rollback state mid-flight.
+        # ``upsert`` guards against the unique (paper_id, execution_id)
+        # index; if the transaction still fails, roll back before
+        # propagating so the session stays usable.
+        try:
+            for record in knowledge:
+                self._repository.upsert(record)
+        except Exception:
+            self._session.rollback()
+            raise
 
         reason_counts = Counter(f.reason.value for f in failures)
         stats = ExtractionStats(
@@ -339,7 +367,9 @@ class ExtractionService:
             tokens_used=usage.total_tokens,
         )
 
-        return self._repository.create(knowledge)
+        # Persistence is deferred to the caller so concurrent LLM calls
+        # never touch the shared session (see ``extract_for_investigation``).
+        return knowledge
 
     @staticmethod
     def _is_low_quality(output: ExtractionOutput) -> bool:

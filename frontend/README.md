@@ -28,28 +28,24 @@ React 19 + TypeScript 6 + Vite 8 workspace for the Resyntha research intelligenc
 
 ## Routing
 
-Defined in `src/app/router.tsx` using `createBrowserRouter`:
+Defined in `src/routes/index.tsx` via `createBrowserRouter` (re-exported by `src/app/router.tsx`):
 
 ```
-/                          → redirect to /investigations
-/investigations            → DashboardPage (list all)
-/investigations/:id        → InvestigationLayout (nested)
-  /overview                → OverviewPage
-  /papers                  → PapersPage
-  /landscape               → LandscapePage
-  /artifacts               → ArtifactsPage
-  /executions              → ExecutionsPage
-  /knowledge               → WorkspaceKnowledge
-  /graph                   → GraphPage
-  /notes                   → NotesPage
-  /copilot                 → CopilotPage
-  /analysis                → WorkspaceAnalysis
-  /validation              → WorkspaceValidation
-  /timeline                → WorkspaceTimeline
-  /gaps                    → WorkspaceResearchGaps
-/pipeline                  → Pipeline
-/settings                  → Settings
-*                          → NotFound
+/                        → DashboardPage (investigation list)
+/investigations/:id      → InvestigationLayout (nested)
+  (index)                → OverviewPage
+  papers                 → PapersPage
+  landscape              → LandscapePage
+  artifacts              → ArtifactsPage
+  executions             → ExecutionsPage
+  graph                  → GraphPage
+  notes                  → NotesPage
+  copilot                → CopilotPage
+/investigations          → redirect to /
+/research, /artifacts    → redirects
+/pipeline                → PipelinePage
+/settings                → SettingsPage
+*                        → NotFound
 ```
 
 - Protected routes rendered inside `AppShell` (sidebar + top bar + workspace layout).
@@ -87,20 +83,19 @@ features/investigations/
 
 Configured in `src/app/query-client.ts` with:
 
-- `staleTime: 30_000` — 30s before refetch
-- `retry: 1` — single retry on failure
+- `staleTime: 5 * 60 * 1000` — data is fresh for 5 minutes
+- `gcTime: 30 * 60 * 1000` — cache garbage-collected after 30 minutes
+- `retry: 2` — two retries on failure
 - `refetchOnWindowFocus: false`
 
-Custom hooks in `src/hooks/` wrap TanStack Query:
+Custom hooks in `src/hooks/` wrap TanStack Query. None override `staleTime`/`retry` — all use the global defaults above:
 
-| Hook | Endpoint | Stale Time |
-|------|----------|------------|
-| `useInvestigations()` | `GET /investigations` | 30s |
-| `useInvestigation(id)` | `GET /investigations/:id` | 30s |
-| `usePapers(id)` | `GET /investigations/:id/papers` | 60s |
-| `useExecutions(id)` | `GET /investigations/:id/executions` | 15s |
-| `useArtifacts(id)` | `GET /investigations/:id/artifacts` | 30s |
-| `useCopilot(id)` | `GET /investigations/:id/copilot/messages` | 0 (always fresh) |
+- `useInvestigations()` → `GET /investigations/`
+- `useInvestigation(id)` → `GET /investigations/:id`
+- `usePaperSources(id)` → `GET /investigations/:id/papers`
+- `useExecutions(id)` / `useTimeline(executions)` → `GET /investigations/:id/executions`
+- `useArtifacts(id)` → `GET /investigations/:id/artifacts`
+- `useCopilotHistory(id)`, `useCopilotChat`, `useCopilotStream` → copilot messages/chat/stream
 
 Mutations use `useMutation` with optimistic updates and query invalidation.
 
@@ -108,7 +103,7 @@ Mutations use `useMutation` with optimistic updates and query invalidation.
 
 ## State Management
 
-Three Zustand stores in `src/stores/`:
+Four Zustand stores in `src/stores/`:
 
 | Store | File | Purpose |
 |-------|------|---------|

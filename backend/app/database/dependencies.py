@@ -15,6 +15,12 @@ from app.database.session import SessionLocal
 async def get_db() -> AsyncIterator[Session]:
     """Yield a database session for the request lifetime.
 
+    The session is a unit of work for the whole request: it is committed
+    when the handler completes successfully and rolled back if it raises.
+    Repositories/services that only ``flush()`` therefore still persist
+    their changes; services that already commit explicitly are unaffected
+    (the teardown commit is then a no-op).
+
     Usage in a route handler::
 
         @router.get("/items")
@@ -24,5 +30,9 @@ async def get_db() -> AsyncIterator[Session]:
     db = SessionLocal()
     try:
         yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()

@@ -122,7 +122,7 @@ python -c "from app.workers.retrieval_job import retrieval_job; print('OK')"
 
 **Common fixes**:
 - Ensure `REDIS_URL` is set and Redis is running
-- Check that all job functions are listed in `WorkerSettings.FUNCTIONS`
+- Check that all job functions are listed in `WorkerSettings.functions` (lowercase attribute)
 - Verify no syntax errors in job files
 - Check worker logs for import errors
 
@@ -180,7 +180,7 @@ grep RATE_LIMIT_BACKEND .env
 
 ## Health Endpoint Failures
 
-**Symptom**: `/health` or `/ready` return partial/failure status.
+**Symptom**: `/api/v1/health` or `/api/v1/ready` return partial/failure status.
 
 **Common causes**:
 
@@ -194,11 +194,12 @@ grep RATE_LIMIT_BACKEND .env
 
 **Check each**:
 ```bash
-# Database
-psql "$DATABASE_URL" -c "SELECT 1"
+# Database — note: DATABASE_URL is a SQLAlchemy DSN (postgresql+psycopg://...).
+# Use psql with a plain DSN, or the compose container:
+docker compose exec postgres psql -U postgres -d resyntha -c "SELECT 1"
 
-# Redis
-redis-cli ping
+# Redis (compose container — a host redis-cli may be absent)
+docker exec resyntha-redis redis-cli ping
 
 # LLM
 curl -s https://api.groq.com/openai/v1/models \
@@ -235,7 +236,7 @@ CORS_ORIGINS=http://localhost:5173,http://localhost:3000,https://yourdomain.com
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
-Copy the output to `SECRET_KEY` in your `.env.production`.
+Copy the output to `SECRET_KEY` in your `backend/.env` (the only env file the app loads outside containers; in Docker, set it in `backend/.env.docker`).
 
 ---
 

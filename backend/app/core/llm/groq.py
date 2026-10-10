@@ -12,6 +12,7 @@ before leaving the provider.
 import asyncio
 import json
 from collections.abc import AsyncIterator
+import random
 
 from groq import APIError, APITimeoutError, AsyncGroq, RateLimitError
 from pydantic import BaseModel, ValidationError
@@ -85,10 +86,7 @@ class GroqProvider(BaseLLMProvider):
                 validated = response_model.model_validate(parsed)
                 return validated, usage_data
 
-            except LLMParsingError:
-                raise
-
-            except (ValidationError, json.JSONDecodeError) as exc:
+            except (ValidationError, json.JSONDecodeError, LLMParsingError) as exc:
                 last_error = exc
                 logger.warning(
                     "llm_validation_failure",
@@ -97,6 +95,9 @@ class GroqProvider(BaseLLMProvider):
                     error=str(exc)[:500],
                 )
                 if attempt < max_retries - 1:
+                    wait = min(2**attempt * 2, 60.0)
+                    jitter = random.uniform(0, 0.1 * wait)
+                    await asyncio.sleep(wait + jitter)
                     continue
                 raise
 
@@ -108,9 +109,24 @@ class GroqProvider(BaseLLMProvider):
                     model=self._model,
                     error=str(exc)[:200],
                 )
+                status_code = getattr(exc, "status_code", 500)
+                if status_code and 400 <= status_code < 500 and status_code not in (408, 429):
+                    raise LLMAPIError(f"Permanent Groq API error: {exc}") from exc
+
                 if attempt < max_retries - 1:
                     wait = 2**attempt * 2
-                    await asyncio.sleep(wait)
+
+                    if isinstance(exc, RateLimitError) and getattr(exc, "response", None):
+                        retry_after = exc.response.headers.get("retry-after")
+                        if retry_after:
+                            try:
+                                wait = max(wait, float(retry_after))
+                            except ValueError:
+                                pass
+
+                    wait = min(wait, 60.0)
+                    jitter = random.uniform(0, 0.1 * wait)
+                    await asyncio.sleep(wait + jitter)
                     continue
                 if isinstance(exc, RateLimitError):
                     raise LLMRateLimitError(

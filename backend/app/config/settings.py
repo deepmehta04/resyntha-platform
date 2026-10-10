@@ -120,9 +120,12 @@ class Settings(BaseSettings):
 
     # Groq (default provider)
     GROQ_API_KEY: str = ""
-    LLM_MODEL: str = "llama-3.3-70b-versatile"
+    # Groq decommissioned ``llama-3.3-70b-versatile``; gpt-oss-120b is the
+    # current flagship chat model.  Overridable via LLM_MODEL.
+    LLM_MODEL: str = "openai/gpt-oss-120b"
     LLM_MAX_TOKENS: int = 4096
     LLM_TEMPERATURE: float = 0.3
+    LLM_EXTRACTION_CONCURRENCY: int = 2
 
     # OpenAI (optional)
     OPENAI_API_KEY: str = ""
@@ -214,6 +217,11 @@ class Settings(BaseSettings):
         if isinstance(v, str) and v.lower() in ("redis", "memory"):
             return v.lower()
         return "redis"
+
+    @field_validator("LLM_EXTRACTION_CONCURRENCY")
+    @classmethod
+    def validate_extraction_concurrency(cls, v: int) -> int:
+        return max(1, min(10, v))
 
     @property
     def cors_origin_list(self) -> list[str]:

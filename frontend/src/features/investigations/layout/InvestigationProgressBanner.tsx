@@ -34,7 +34,10 @@ export function InvestigationProgressBanner({
   const total = stages.length;
   const completed = stages.filter(
     (s) =>
-      s.status === "completed" || s.status === "failed" || s.status === "skipped",
+      s.status === "completed" ||
+      s.status === "partial_success" ||
+      s.status === "failed" ||
+      s.status === "skipped",
   ).length;
   const failed = stages.filter((s) => s.status === "failed").length;
 

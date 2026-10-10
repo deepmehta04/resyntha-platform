@@ -1,4 +1,4 @@
-import { CheckCircle2, XCircle, Clock, Play, SkipForward } from "lucide-react";
+import { CheckCircle2, XCircle, Clock, Play, SkipForward, AlertTriangle } from "lucide-react";
 
 import type { ExecutionStage, ExecutionStageStatus } from "@/types";
 import { formatDuration } from "@/lib/format";
@@ -20,15 +20,22 @@ const STATUS_CONFIG: Record<
   pending: { icon: Clock, color: "text-text-muted", label: "Pending" },
   running: { icon: Play, color: "text-accent-default", label: "Running" },
   completed: { icon: CheckCircle2, color: "text-success", label: "Completed" },
+  partial_success: { icon: AlertTriangle, color: "text-warning", label: "Partial" },
   failed: { icon: XCircle, color: "text-destructive", label: "Failed" },
   skipped: { icon: SkipForward, color: "text-text-muted", label: "Skipped" },
+};
+
+const FALLBACK_CONFIG = {
+  icon: AlertTriangle,
+  color: "text-text-muted",
+  label: "Unknown",
 };
 
 export function ExecutionStageCard({
   stage,
   isLast,
 }: ExecutionStageCardProps) {
-  const config = STATUS_CONFIG[stage.status];
+  const config = STATUS_CONFIG[stage.status] ?? FALLBACK_CONFIG;
   const Icon = config.icon;
 
   return (
@@ -45,11 +52,13 @@ export function ExecutionStageCard({
             "flex h-7 w-7 items-center justify-center rounded-full border-2",
             stage.status === "completed"
               ? "border-success bg-success/10"
-              : stage.status === "failed"
-                ? "border-destructive bg-destructive/10"
-                : stage.status === "running"
-                  ? "border-accent-default bg-accent-default/10"
-                  : "border-border bg-surface-active",
+              : stage.status === "partial_success"
+                ? "border-warning bg-warning/10"
+                : stage.status === "failed"
+                  ? "border-destructive bg-destructive/10"
+                  : stage.status === "running"
+                    ? "border-accent-default bg-accent-default/10"
+                    : "border-border bg-surface-active",
           )}
         >
           {stage.status === "running" ? (

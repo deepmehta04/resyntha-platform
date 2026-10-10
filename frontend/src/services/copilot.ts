@@ -50,6 +50,8 @@ export async function sendChatMessage(
   return data;
 }
 
+import { env } from "@/lib/env";
+
 export async function streamChatMessage(
   investigationId: string,
   question: string,
@@ -58,8 +60,7 @@ export async function streamChatMessage(
   onDone: (chunk: StreamChunk) => void,
   onError: (message: string) => void,
 ): Promise<void> {
-  const baseUrl =
-    import.meta.env.VITE_API_URL ?? "http://localhost:8000/api/v1";
+  const baseUrl = env.apiUrl;
 
   const response = await fetch(
     `${baseUrl}/investigations/${investigationId}/copilot/chat/stream`,

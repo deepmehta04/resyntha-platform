@@ -7,7 +7,7 @@ export interface LandscapeData {
   methodologies: Methodology[];
   technologies: Technology[];
   datasets: Dataset[];
-  temporal_trends: TemporalTrend[];
+  temporal: TemporalSection | null;
   collaborations: CollaborationData;
 }
 
@@ -15,7 +15,7 @@ export interface LandscapeData {
 
 export interface LandscapeOverview {
   total_papers: number;
-  years_covered: string;
+  years_covered: number[];
   total_institutions: number;
   total_technologies: number;
   total_datasets: number;
@@ -66,12 +66,10 @@ export interface Dataset {
 
 /* ── Temporal Trends ──────────────────────────────────────────── */
 
-export interface TemporalTrend {
-  year: number;
-  paper_count: number;
-  methodology_adoptions: number;
-  technology_adoptions: number;
-  dataset_usage_count: number;
+export interface TemporalSection {
+  years_covered: number[];
+  total_papers: number;
+  papers_per_year: Record<string, number>;
 }
 
 /* ── Collaborations ───────────────────────────────────────────── */

@@ -7,7 +7,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
-from app.modules.execution.schemas.request import CreateExecutionRequest
+from app.modules.execution.domain.models import ExecutionStatus
+from app.modules.execution.schemas.request import (
+    CreateExecutionRequest,
+    UpdateExecutionRequest,
+)
 from app.modules.execution.service.service import ExecutionService
 from app.modules.investigation.service.service import InvestigationService
 from app.modules.paper.domain.models import InvestigationPaper
@@ -74,12 +78,36 @@ async def retrieve_papers(
         CreateExecutionRequest(trigger="manual"),
     )
 
-    await enqueue_retrieval(
-        execution_id=str(execution.id),
-        investigation_id=str(investigation_id),
-        query=body.query,
-        paper_limit=body.paper_limit,
-    )
+    try:
+        await enqueue_retrieval(
+            execution_id=str(execution.id),
+            investigation_id=str(investigation_id),
+            query=body.query,
+            paper_limit=body.paper_limit,
+        )
+    except Exception as exc:
+        # If the job cannot be enqueued (e.g. Redis is unavailable), the
+        # execution must not be left PENDING forever — otherwise
+        # ``has_active_execution`` would block every future retrieval for
+        # this investigation.  Mark it FAILED with an actionable reason and
+        # surface a retryable error to the client.
+        logger.exception(
+            "retrieval_enqueue_failed",
+            execution_id=str(execution.id),
+            investigation_id=str(investigation_id),
+        )
+        execution_service.update_metadata(
+            execution.id,
+            {"error": f"Failed to enqueue retrieval job: {type(exc).__name__}"},
+        )
+        execution_service.update_execution(
+            execution.id,
+            UpdateExecutionRequest(status=ExecutionStatus.FAILED),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not enqueue the retrieval job. Please try again.",
+        ) from exc
 
     logger.info(
         "retrieval_enqueued",

@@ -171,13 +171,18 @@ class RetrievalCoordinator:
         deduped = self._resolver.resolve(merged)
         ranked = self._ranking.rank(deduped)
 
+        if limit > 0:
+            final_papers = ranked[:limit]
+        else:
+            final_papers = []
+
         duplicates_removed = papers_fetched - len(ranked)
-        avg_score = round(sum(p.score for p in ranked) / len(ranked), 2) if ranked else 0.0
+        avg_score = round(sum(p.score for p in final_papers) / len(final_papers), 2) if final_papers else 0.0
 
         metrics: dict = {
             "providers": provider_metrics,
             "papers_fetched": papers_fetched,
-            "papers_unique": len(ranked),
+            "papers_unique": len(final_papers),
             "duplicates_removed": duplicates_removed,
             "average_score": avg_score,
             "cache_enabled": self._redis is not None,
@@ -185,9 +190,9 @@ class RetrievalCoordinator:
         logger.info(
             "coordinator_completed",
             papers_fetched=papers_fetched,
-            papers_unique=len(ranked),
+            papers_unique=len(final_papers),
             duplicates_removed=duplicates_removed,
             average_score=avg_score,
             cache_enabled=self._redis is not None,
         )
-        return ranked, metrics
+        return final_papers, metrics

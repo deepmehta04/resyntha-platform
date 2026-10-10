@@ -18,7 +18,7 @@ Research Topic
 │  RETRIEVE ──▶ VALIDATE ──▶ PERSIST ──▶ EXTRACT ──▶ ANALYZE   │
 │   3 APIs       8 rules      DB write    LLM/copy   clusters  │
 │   concurrent   composite    link to     retry      keywords  │
-│   dedup        score        invest.     11 fields  distros  │
+│   dedup        score        invest.     18 fields  distros  │
 │                                                              │
 │  GAP DETECTION ──▶ ARTIFACT ──▶ TIMELINE ──▶ COPILOT        │
 │  6 rules         package       record       RAG chat         │
@@ -115,7 +115,7 @@ If semantic retrieval returns no sections, the copilot falls back to a **heurist
 The intelligence engine transforms extracted knowledge into structured intelligence.
 
 ```
-Extracted Knowledge (per paper, 11 fields)
+Extracted Knowledge (per paper, 18 fields)
       │
       ▼
 ┌──────────────────────────────────────────────────────────────┐

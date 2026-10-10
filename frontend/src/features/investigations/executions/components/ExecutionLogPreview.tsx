@@ -16,20 +16,29 @@ export function ExecutionLogPreview({
   const [expanded, setExpanded] = useState(false);
 
   const logEntries = stages
-    .filter((s) => s.error_message || s.status === "running" || s.status === "completed")
-    .map((s) => ({
-      id: s.id,
-      timestamp: s.started_at,
-      stage: s.stage_name,
-      message:
-        s.error_message ??
-        (s.status === "running"
+    .filter(
+      (s) =>
+        s.error_message ||
+        s.status === "running" ||
+        s.status === "completed" ||
+        s.status === "partial_success",
+    )
+    .map((s) => {
+      const message = s.error_message
+        ? s.error_message
+        : s.status === "running"
           ? `${s.stage_name} stage is running...`
-          : s.status === "completed"
-            ? `${s.stage_name} completed successfully.`
-            : ""),
-      level: s.error_message ? "error" : "info" as "error" | "info",
-    }));
+          : s.status === "partial_success"
+            ? `${s.stage_name} completed with partial results.`
+            : `${s.stage_name} completed successfully.`;
+      return {
+        id: s.id,
+        timestamp: s.started_at,
+        stage: s.stage_name,
+        message,
+        level: (s.error_message ? "error" : "info") as "error" | "info",
+      };
+    });
 
   if (logEntries.length === 0) {
     return (
