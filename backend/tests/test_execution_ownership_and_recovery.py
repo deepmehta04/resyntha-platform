@@ -150,7 +150,7 @@ class TestExecutionOwnershipSQLite:
 
     def test_lease_renewal_and_expired_reclamation(self) -> None:
         factory = _sqlite_session_factory()
-        t0 = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
+        t0 = datetime.now(UTC)
         with factory() as db:
             _, execution = _seed(db)
             svc = ExecutionService(db)
@@ -205,7 +205,7 @@ class TestExecutionOwnershipSQLite:
 
     def test_stale_worker_blocked_across_all_writes(self) -> None:
         factory = _sqlite_session_factory()
-        t0 = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
+        t0 = datetime.now(UTC)
         with factory() as db:
             inv, execution = _seed(db)
             svc = ExecutionService(db)
