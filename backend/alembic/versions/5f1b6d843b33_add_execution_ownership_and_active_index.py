@@ -80,6 +80,20 @@ def upgrade() -> None:
         """
     )
 
+    # Assign a bounded recovery window to surviving legacy RUNNING executions
+    # (which predate leases and have NULL lease_expires_at / owner_token): any
+    # truly active legacy worker gets 120s to finish COMPLETED, after which
+    # ExecutionRecoveryService deterministically reconciles or closes orphaned
+    # runs (list_stale_running also catches any RUNNING row with NULL lease).
+    op.execute(
+        """
+        UPDATE executions
+        SET lease_expires_at = clock_timestamp() + interval '120 seconds'
+        WHERE status::text = 'RUNNING'
+          AND lease_expires_at IS NULL
+        """
+    )
+
     op.create_index(
         "ix_executions_active_lease",
         "executions",

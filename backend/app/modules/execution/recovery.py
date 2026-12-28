@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
@@ -12,6 +13,7 @@ from app.modules.execution.domain.models import (
     ExecutionStageStatus,
     ExecutionStatus,
 )
+from app.modules.execution.ownership import _current_db_time
 from app.modules.execution.repository.repository import (
     ExecutionRepository,
     ExecutionStageRepository,
@@ -45,7 +47,7 @@ class RecoveryReport:
 
 
 class ExecutionRecoveryService:
-    """Detects expired RUNNING execution leases and recovers them safely."""
+    """Detects expired or unleased RUNNING executions and recovers them safely."""
 
     def __init__(self, session: Session, pipeline_name: str = "retrieval") -> None:
         self._session = session
@@ -62,28 +64,39 @@ class ExecutionRecoveryService:
         limit: int = 50,
         enqueue_fn: EnqueueFn | None = None,
     ) -> RecoveryReport:
-        """Sweep stale RUNNING executions and reconcile, fail, or requeue."""
+        """Sweep stale RUNNING executions one locked row per transaction.
+
+        Locking and committing one execution per iteration ensures
+        ``FOR UPDATE SKIP LOCKED`` partitions work cleanly across concurrent
+        sweeps without dropping row locks mid-batch.
+        """
         from app.workers.retrieval_job import _finalize_execution
 
-        current_time = now or datetime.now(UTC)
+        current_time = now if now is not None else _current_db_time(self._session)
         report = RecoveryReport()
-        stale = list(self._exec_repo.list_stale_running(now=current_time, limit=limit))
-        report.scanned = len(stale)
-
-        candidates = [
-            (
-                execution.id,
-                execution.investigation_id,
-                execution.attempt_number,
-                execution.ownership_version,
-                dict(execution._metadata or {}),
-            )
-            for execution in stale
-        ]
-
+        seen_ids: list[uuid.UUID] = []
         expected_stages: Sequence[str] = registry.stage_names(self._pipeline_name)
 
-        for exec_id, inv_id, attempt_number, ownership_version, meta in candidates:
+        while report.scanned < limit:
+            batch = list(
+                self._exec_repo.list_stale_running(
+                    now=current_time,
+                    limit=1,
+                    exclude_ids=seen_ids or None,
+                )
+            )
+            if not batch:
+                break
+
+            execution = batch[0]
+            exec_id = execution.id
+            inv_id = execution.investigation_id
+            attempt_number = execution.attempt_number
+            ownership_version = execution.ownership_version
+            meta = dict(execution._metadata or {})
+            seen_ids.append(exec_id)
+            report.scanned += 1
+
             stages = list(self._stage_repo.list_by_execution(exec_id))
             recorded_names = {s.stage_name for s in stages}
             all_terminal = (
@@ -110,6 +123,8 @@ class ExecutionRecoveryService:
                         report.reconciled_failed += 1
                     else:
                         report.reconciled_completed += 1
+                else:
+                    self._session.rollback()
                 continue
 
             # 2. Retry budget exhausted: finalize cleanly as FAILED.
@@ -126,6 +141,8 @@ class ExecutionRecoveryService:
                 )
                 if finalized:
                     report.failed_max_attempts += 1
+                else:
+                    self._session.rollback()
                 continue
 
             # 3. Reclaimable mid-pipeline crash: inspect persisted enqueue parameters.
@@ -141,15 +158,17 @@ class ExecutionRecoveryService:
                 )
                 if finalized:
                     report.failed_missing_metadata += 1
+                else:
+                    self._session.rollback()
                 continue
 
-            staged = self._exec_repo.stage_for_requeue(
+            new_version = self._exec_repo.stage_for_requeue(
                 exec_id,
                 expected_version=ownership_version,
                 grace_seconds=grace_seconds,
                 now=current_time,
             )
-            if not staged:
+            if new_version is None:
                 self._session.rollback()
                 continue
             self._session.commit()
@@ -175,6 +194,15 @@ class ExecutionRecoveryService:
                         "stale_execution_requeue_failed",
                         execution_id=str(exec_id),
                     )
+                    try:
+                        self._exec_repo.expire_requeue_grace(
+                            exec_id,
+                            expected_version=new_version,
+                            now=now,
+                        )
+                        self._session.commit()
+                    except Exception:
+                        self._session.rollback()
             else:
                 report.requeued += 1
 
