@@ -121,7 +121,15 @@ def _finalize_execution(
     """
     verify_owned_execution_for_write(session, ownership)
 
-    execution = session.get(Execution, execution_id)
+    if isinstance(session, Session):
+        execution = session.scalars(
+            select(Execution)
+            .where(Execution.id == execution_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).first()
+    else:
+        execution = session.get(Execution, execution_id)
     if execution is None or execution.status in _TERMINAL_EXECUTION_STATUSES:
         return False
 
@@ -763,14 +771,20 @@ async def retrieval_job(
             error=str(exc),
         )
 
-        if attempt >= MAX_RETRIES:
+        effective_attempt = max(
+            attempt,
+            ownership.attempt_number if ownership is not None else attempt,
+        )
+        if effective_attempt >= MAX_RETRIES:
             try:
                 _finalize_execution(
                     session,
                     execution_id,
                     investigation_id,
                     ExecutionStatus.FAILED,
-                    message=f"Pipeline failed after {attempt} attempts: {type(exc).__name__}",
+                    message=(
+                        f"Pipeline failed after {effective_attempt} attempts: {type(exc).__name__}"
+                    ),
                     ownership=ownership,
                 )
             except (StaleOwnershipError, ExecutionCancelledError):

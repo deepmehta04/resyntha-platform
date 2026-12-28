@@ -13,7 +13,14 @@ from app.modules.execution.domain.models import (
     ExecutionStageStatus,
     ExecutionStatus,
 )
-from app.modules.execution.ownership import ExecutionOwnershipContext
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    _current_db_time,
+)
+
+
+def _resolve_now(session: Session, now: datetime | None) -> datetime:
+    return now if now is not None else _current_db_time(session)
 
 
 class ExecutionRepository:
@@ -29,8 +36,16 @@ class ExecutionRepository:
         self._session.refresh(execution)
         return execution
 
-    def get_by_id(self, execution_id: uuid.UUID) -> Execution | None:
-        """Return an execution by primary key, or ``None``."""
+    def get_by_id(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Execution | None:
+        """Return an execution by primary key, optionally acquiring ``FOR UPDATE``."""
+        if for_update:
+            stmt = select(Execution).where(Execution.id == execution_id).with_for_update()
+            return self._session.scalars(stmt.execution_options(populate_existing=True)).first()
         return self._session.get(Execution, execution_id)
 
     def list_by_investigation(
@@ -67,7 +82,7 @@ class ExecutionRepository:
         statement and returns an ``ExecutionOwnershipContext``, or ``None``
         when held by another active worker or already terminal.
         """
-        current_time = now or datetime.now(UTC)
+        current_time = _resolve_now(self._session, now)
         expires_at = current_time + timedelta(seconds=lease_ttl_seconds)
 
         stmt = (
@@ -123,7 +138,7 @@ class ExecutionRepository:
         Returns the new ``lease_expires_at`` timestamp, or ``None`` if the
         execution was reclaimed, cancelled, or finalized.
         """
-        current_time = now or datetime.now(UTC)
+        current_time = _resolve_now(self._session, now)
         new_expiry = current_time + timedelta(seconds=lease_ttl_seconds)
 
         stmt = (
@@ -158,17 +173,21 @@ class ExecutionRepository:
         *,
         now: datetime | None = None,
         limit: int = 50,
+        exclude_ids: Sequence[uuid.UUID] | None = None,
     ) -> Sequence[Execution]:
-        """Return RUNNING executions whose lease has expired."""
-        current_time = now or datetime.now(UTC)
-        stmt = (
-            select(Execution)
-            .where(
-                Execution.status == ExecutionStatus.RUNNING,
-                Execution.lease_expires_at.is_not(None),
+        """Return RUNNING executions whose lease has expired or is unset."""
+        current_time = _resolve_now(self._session, now)
+        stmt = select(Execution).where(
+            Execution.status == ExecutionStatus.RUNNING,
+            or_(
+                Execution.lease_expires_at.is_(None),
                 Execution.lease_expires_at < current_time,
-            )
-            .order_by(Execution.lease_expires_at.asc())
+            ),
+        )
+        if exclude_ids:
+            stmt = stmt.where(Execution.id.notin_(list(exclude_ids)))
+        stmt = (
+            stmt.order_by(Execution.lease_expires_at.asc().nulls_first())
             .limit(limit)
             .with_for_update(skip_locked=True)
         )
@@ -181,15 +200,16 @@ class ExecutionRepository:
         expected_version: int,
         grace_seconds: float = 30.0,
         now: datetime | None = None,
-    ) -> bool:
+    ) -> int | None:
         """Invalidate the stalled owner fence and mark execution reclaimable.
 
         Clears ``owner_token`` (fencing out any stalled worker immediately),
         increments ``ownership_version``, and pushes ``lease_expires_at`` out
         by a short recovery grace window so concurrent cron sweeps do not
         double-enqueue to Redis while the new worker picks up the job.
+        Returns the new ``ownership_version`` when staged, or ``None``.
         """
-        current_time = now or datetime.now(UTC)
+        current_time = _resolve_now(self._session, now)
         grace_expiry = current_time + timedelta(seconds=grace_seconds)
         stmt = (
             update(Execution)
@@ -205,10 +225,41 @@ class ExecutionRepository:
                 updated_at=current_time,
             )
             .execution_options(synchronize_session=False)
+            .returning(Execution.ownership_version)
+        )
+        new_version = self._session.execute(stmt).scalar_one_or_none()
+        return int(new_version) if new_version is not None else None
+
+    def expire_requeue_grace(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        expected_version: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Immediately expire recovery grace window when Redis enqueue fails.
+
+        Guarded by ``status = RUNNING AND owner_token IS NULL AND
+        ownership_version = expected_version`` so an intervening worker claim
+        cannot be disrupted.
+        """
+        current_time = _resolve_now(self._session, now)
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == execution_id,
+                Execution.status == ExecutionStatus.RUNNING,
+                Execution.owner_token.is_(None),
+                Execution.ownership_version == expected_version,
+            )
+            .values(
+                lease_expires_at=current_time - timedelta(seconds=1),
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
             .returning(Execution.id)
         )
-        updated_id = self._session.execute(stmt).scalar_one_or_none()
-        return updated_id is not None
+        return self._session.execute(stmt).scalar_one_or_none() is not None
 
 
 class ExecutionStageRepository:

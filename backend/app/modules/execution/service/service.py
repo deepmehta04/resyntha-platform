@@ -186,7 +186,10 @@ class ExecutionService:
         Returns ``None`` when the execution does not exist.
         """
         verify_owned_execution_for_write(self._session, ownership)
-        execution = self._repository.get_by_id(execution_id)
+        if ownership is None and isinstance(self._session, Session):
+            execution = self._repository.get_by_id(execution_id, for_update=True)
+        else:
+            execution = self._repository.get_by_id(execution_id)
         if execution is None:
             return None
 

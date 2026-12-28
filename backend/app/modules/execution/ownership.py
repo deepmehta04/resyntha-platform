@@ -6,8 +6,9 @@ import os
 import socket
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.modules.execution.domain.models import Execution, ExecutionStatus
@@ -15,6 +16,20 @@ from app.modules.execution.exceptions import (
     ExecutionCancelledError,
     StaleOwnershipError,
 )
+
+
+def _current_db_time(session: Session) -> datetime:
+    """Return authoritative DB wall-clock UTC time (PostgreSQL ``clock_timestamp``)."""
+    try:
+        bind = session.get_bind()
+    except Exception:
+        bind = getattr(session, "bind", None)
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect_name == "postgresql":
+        db_now = session.scalar(select(func.clock_timestamp()))
+        if isinstance(db_now, datetime):
+            return db_now if db_now.tzinfo is not None else db_now.replace(tzinfo=UTC)
+    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -38,6 +53,8 @@ def generate_owner_token() -> str:
 def verify_owned_execution_for_write(
     session: Session,
     ownership: ExecutionOwnershipContext | None,
+    *,
+    now: datetime | None = None,
 ) -> None:
     """Verify inside the caller's transaction that *ownership* still holds.
 
@@ -45,19 +62,24 @@ def verify_owned_execution_for_write(
     outside a worker claim), this check is a no-op.  When an ownership
     handle is supplied, acquires ``FOR UPDATE`` on the parent ``executions``
     row so a concurrent reclaim cannot slip in between verification and the
-    child write (artifacts, extractions, stage transitions, or finalization).
-
-    Raises ``ExecutionCancelledError`` when the execution was cancelled, or
-    ``StaleOwnershipError`` when missing, non-running, or fenced out.
+    child write (artifacts, extractions, stage transitions, or finalization),
+    and checks:
+    - Execution exists and is still ``RUNNING`` (not cancelled or terminal).
+    - ``owner_token`` and ``ownership_version`` match the active lease.
+    - ``lease_expires_at`` is present and has not expired relative to
+      authoritative PostgreSQL ``clock_timestamp()`` wall-clock time.
     """
     if ownership is None:
         return
+
+    current_time = now or _current_db_time(session)
 
     stmt = (
         select(
             Execution.status,
             Execution.owner_token,
             Execution.ownership_version,
+            Execution.lease_expires_at,
         )
         .where(Execution.id == ownership.execution_id)
         .with_for_update()
@@ -71,7 +93,7 @@ def verify_owned_execution_for_write(
             reason="execution_not_found",
         )
 
-    exec_status, current_token, current_version = row
+    exec_status, current_token, current_version, lease_expires_at = row
     if exec_status == ExecutionStatus.CANCELLED:
         raise ExecutionCancelledError(ownership.execution_id)
     if exec_status != ExecutionStatus.RUNNING:
@@ -89,6 +111,27 @@ def verify_owned_execution_for_write(
             expected_version=ownership.ownership_version,
             actual_version=current_version,
             reason="fencing_token_mismatch",
+        )
+    if lease_expires_at is None:
+        raise StaleOwnershipError(
+            ownership.execution_id,
+            owner_token=ownership.owner_token,
+            expected_version=ownership.ownership_version,
+            actual_version=current_version,
+            reason="lease_missing",
+        )
+    expires_utc = (
+        lease_expires_at
+        if lease_expires_at.tzinfo is not None
+        else lease_expires_at.replace(tzinfo=UTC)
+    )
+    if expires_utc <= current_time:
+        raise StaleOwnershipError(
+            ownership.execution_id,
+            owner_token=ownership.owner_token,
+            expected_version=ownership.ownership_version,
+            actual_version=current_version,
+            reason="lease_expired",
         )
 
 
