@@ -15,6 +15,12 @@ from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
+from app.contracts import (
+    GapAnalysisInput,
+    GapAnalysisOutput,
+    StageOutcomeStatus,
+)
+from app.modules.execution.ownership import ExecutionOwnershipContext
 from app.modules.extraction.repository.repository import ExtractionRepository
 from app.modules.gap_detection.artifact.builder import GapArtifactBuilder
 from app.modules.gap_detection.domain.gap import (
@@ -52,7 +58,7 @@ class GapDetectionService:
     Parameters
     ----------
     session:
-        Async SQLAlchemy session.
+        SQLAlchemy session.
     rules:
         List of rule classes to run. Defaults to all built-in rules.
     """
@@ -61,11 +67,16 @@ class GapDetectionService:
         self,
         session: Session,
         rules: list[type[BaseGapRule]] | None = None,
+        ownership: ExecutionOwnershipContext | None = None,
     ) -> None:
         self._session = session
         self._extraction_repo = ExtractionRepository(session)
-        self._artifact_builder = GapArtifactBuilder(session)
+        self._artifact_builder = GapArtifactBuilder(session, ownership=ownership)
         self._rule_classes = rules or _DEFAULT_RULES
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._artifact_builder.set_ownership(ownership)
 
     def detect_gaps(
         self,
@@ -116,6 +127,22 @@ class GapDetectionService:
         )
 
         return report
+
+    def detect_gaps_contract(
+        self,
+        request: GapAnalysisInput,
+    ) -> GapAnalysisOutput:
+        """Execute deterministic gap analysis returning ``GapAnalysisOutput``."""
+        report = self.detect_gaps(
+            investigation_id=request.context.investigation_id,
+            execution_id=request.context.execution_id,
+        )
+        if request.max_gaps is not None and len(report.gaps) > request.max_gaps:
+            report.gaps = report.gaps[: request.max_gaps]
+        return GapAnalysisOutput(
+            status=StageOutcomeStatus.SUCCESS,
+            report=report,
+        )
 
     def _build_report(self, gaps: list[Gap]) -> ResearchGapReport:
         """Aggregate detected gaps into a structured report."""

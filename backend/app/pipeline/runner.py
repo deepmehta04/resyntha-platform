@@ -8,9 +8,11 @@ All domain logic lives in the stages themselves.
 """
 
 import asyncio
-from collections.abc import Sequence
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 
+from app.modules.execution.exceptions import ExecutionOwnershipError
 from app.pipeline.context import PipelineContext
 from app.pipeline.exceptions import PipelineException
 from app.pipeline.recorder import StageRecorder
@@ -37,11 +39,20 @@ class PipelineRunner:
         retry_policy: RetryPolicy | None = None,
         stage_recorder: StageRecorder | None = None,
         stage_timeout: float | None = None,
+        guard_fn: Callable[[], Awaitable[None] | None] | None = None,
     ) -> None:
         self._stages = list(stages)
         self._retry_policy = retry_policy or RetryPolicy()
         self._stage_recorder = stage_recorder
         self._stage_timeout = stage_timeout if stage_timeout is not None else self.STAGE_TIMEOUT
+        self._guard_fn = guard_fn
+
+    async def _check_guard(self) -> None:
+        if self._guard_fn is None:
+            return
+        res = self._guard_fn()
+        if inspect.isawaitable(res):
+            await res
 
     async def run(self, context: PipelineContext) -> PipelineContext:
         """Execute every stage in order and return the updated context.
@@ -54,6 +65,7 @@ class PipelineRunner:
         context.set_state("stage_count", len(self._stages))
 
         for stage in self._stages:
+            await self._check_guard()
             context.current_stage = stage.name()
             context.set_state("current_stage", stage.name())
 
@@ -98,6 +110,8 @@ class PipelineRunner:
                     f"Retry attempt {attempt}/{self._retry_policy.max_retries}",
                 )
 
+            await self._check_guard()
+
             if self._stage_recorder and context.execution_id is not None:
                 await self._stage_recorder.record_started(
                     context.execution_id,
@@ -123,7 +137,9 @@ class PipelineRunner:
                         str(last_exception),
                     )
                 return PipelineResult.FAILED
-            except PipelineException:
+            except (PipelineException, ExecutionOwnershipError):
+                raise
+            except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 last_exception = exc

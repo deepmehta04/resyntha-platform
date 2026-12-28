@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.modules.analysis.domain.landscape import ResearchLandscape
 from app.modules.artifact.domain.models import Artifact, ArtifactStatus, ArtifactType
 from app.modules.artifact.repository.repository import ArtifactRepository
+from app.modules.execution.ownership import ExecutionOwnershipContext
 from app.observability.logger import get_logger
 
 logger = get_logger(__name__)
@@ -20,8 +21,16 @@ logger = get_logger(__name__)
 class AnalysisArtifactBuilder:
     """Creates a ``RESEARCH_LANDSCAPE`` artifact for an investigation."""
 
-    def __init__(self, session: Session) -> None:
-        self._artifact_repo = ArtifactRepository(session)
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
+        self._artifact_repo = ArtifactRepository(session, ownership=ownership)
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._artifact_repo.set_ownership(ownership)
 
     def create_landscape_artifact(
         self,

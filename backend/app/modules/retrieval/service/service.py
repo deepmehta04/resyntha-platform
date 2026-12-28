@@ -10,6 +10,14 @@ being instantiated directly.
 
 from collections.abc import Sequence
 
+from app.contracts import (
+    ContractError,
+    ProviderFetchSummary,
+    SourceDiscoveryInput,
+    SourceDiscoveryOutput,
+    SourceProvenance,
+    StageOutcomeStatus,
+)
 from app.core.retrieval import BaseRetrievalProvider, RetrievalProviderRegistry
 from app.modules.retrieval.coordinator.coordinator import RetrievalCoordinator
 from app.modules.retrieval.domain.paper import Paper
@@ -91,3 +99,70 @@ class RetrievalService:
             metrics=metrics,
         )
         return papers, metrics
+
+    async def retrieve_contract(
+        self,
+        request: SourceDiscoveryInput,
+    ) -> SourceDiscoveryOutput:
+        """Execute source discovery returning a typed ``SourceDiscoveryOutput``."""
+        papers, metrics = await self.retrieve_with_metrics(
+            request.query,
+            request.paper_limit,
+        )
+        raw_providers = metrics.get("providers") or {}
+        summaries: list[ProviderFetchSummary] = []
+        errors: list[ContractError] = []
+        for provider_name, info in raw_providers.items():
+            succeeded = bool(info.get("success", False))
+            err_msg = info.get("error")
+            summaries.append(
+                ProviderFetchSummary(
+                    provider=str(provider_name),
+                    fetched_count=int(info.get("papers_returned", 0) or 0),
+                    succeeded=succeeded,
+                    error_message=str(err_msg) if err_msg else None,
+                )
+            )
+            if not succeeded and err_msg:
+                errors.append(
+                    ContractError(
+                        code="provider_fetch_failed",
+                        message=f"Provider '{provider_name}' failed: {err_msg}",
+                        retryable=True,
+                        stage="retrieve",
+                    )
+                )
+
+        any_failed = any(not s.succeeded for s in summaries)
+        any_succeeded = any(s.succeeded for s in summaries)
+        if any_failed and any_succeeded:
+            outcome_status = StageOutcomeStatus.PARTIAL_SUCCESS
+        elif any_failed and not papers:
+            outcome_status = StageOutcomeStatus.FAILED
+        else:
+            outcome_status = StageOutcomeStatus.SUCCESS
+
+        provenance = [
+            SourceProvenance(
+                provider=p.source or "unknown",
+                provider_identifier=p.doi or p.url or p.title,
+                doi=p.doi,
+                url=p.url,
+                title=p.title,
+            )
+            for p in papers
+        ]
+
+        return SourceDiscoveryOutput(
+            status=outcome_status,
+            partial_success=outcome_status == StageOutcomeStatus.PARTIAL_SUCCESS,
+            errors=errors,
+            query=request.query,
+            papers=list(papers),
+            provenance=provenance,
+            provider_summaries=summaries,
+            papers_fetched=int(metrics.get("papers_fetched", 0) or 0),
+            papers_unique=int(metrics.get("papers_unique", len(papers)) or 0),
+            duplicates_removed=int(metrics.get("duplicates_removed", 0) or 0),
+            average_score=float(metrics.get("average_score", 0.0) or 0.0),
+        )

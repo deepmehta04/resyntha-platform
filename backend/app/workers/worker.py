@@ -5,16 +5,35 @@ Run with::
     arq app.workers.worker.WorkerSettings
 """
 
-from arq import create_pool
+from arq import create_pool, cron
 from arq.connections import RedisSettings
 
 from app.config import get_settings
+from app.modules.execution.recovery import recover_stale_executions_with_session
 from app.observability.logger import get_logger
 from app.workers.retrieval_job import retrieval_job
 
 logger = get_logger(__name__)
 
 settings = get_settings()
+
+
+async def recover_stale_executions_job(ctx: dict) -> None:
+    """Periodic ARQ cron sweeping stale RUNNING executions with expired leases."""
+    if not get_settings().STALE_EXECUTION_RECOVERY_ENABLED:
+        return None
+    report = await recover_stale_executions_with_session(enqueue_fn=enqueue_retrieval)
+    if report.scanned:
+        logger.info(
+            "stale_execution_recovery_sweep",
+            scanned=report.scanned,
+            reconciled_completed=report.reconciled_completed,
+            reconciled_failed=report.reconciled_failed,
+            requeued=report.requeued,
+            failed_max_attempts=report.failed_max_attempts,
+            errors=report.errors,
+        )
+    return None
 
 
 def _redis_settings() -> RedisSettings | None:
@@ -29,6 +48,7 @@ class WorkerSettings:
     """ARQ worker settings — referenced by ``arq`` CLI and programmatic runner."""
 
     functions = [retrieval_job]
+    cron_jobs = [cron(recover_stale_executions_job, second=0)]
     redis_settings = _redis_settings()
     keep_result: int = 300
     keep_result_failed: int = 300

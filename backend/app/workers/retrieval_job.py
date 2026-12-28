@@ -22,7 +22,7 @@ from app.cache.keys import all_investigation_pattern
 from app.config import get_settings
 from app.core.context import WorkerContext, clear_worker_context, set_worker_context
 from app.core.llm import ProviderFactory
-from app.database.session import SessionLocal
+from app.database.session import SessionLocal, session_scope
 from app.modules.analysis.service.service import AnalysisService
 from app.modules.artifact.service.service import ArtifactService
 from app.modules.copilot.lifecycle.embedding import EmbeddingLifecycle
@@ -32,7 +32,17 @@ from app.modules.execution.domain.models import (
     ExecutionStageStatus,
     ExecutionStatus,
 )
-from app.modules.execution.schemas.request import UpdateExecutionRequest
+from app.modules.execution.exceptions import (
+    ExecutionCancelledError,
+    StaleOwnershipError,
+)
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    generate_owner_token,
+    is_execution_cancelled,
+    verify_owned_execution_for_write,
+)
+from app.modules.execution.repository.repository import ExecutionRepository
 from app.modules.execution.service.service import (
     ExecutionService,
     ExecutionStageService,
@@ -97,15 +107,20 @@ def _finalize_execution(
     *,
     message: str,
     extra_metadata: dict | None = None,
+    ownership: ExecutionOwnershipContext | None = None,
 ) -> bool:
     """Atomically move an execution to a terminal state.
 
-    Writes the execution status, closes out any still-running stage rows,
-    resolves the execution's running timeline events and synchronises the
-    investigation status in a single commit, so those four can never
-    diverge.  Idempotent: returns ``False`` without side effects when the
-    execution is missing or already terminal.
+    Writes the execution status, clears ``lease_expires_at``, closes out any
+    still-running stage rows, resolves running timeline events, and updates
+    the investigation status in a single commit.  When *ownership* is supplied,
+    acquires a row lock and validates ``(owner_token, ownership_version)`` before
+    mutating any records so a fenced worker can never overwrite another worker's
+    run.  Idempotent: returns ``False`` without side effects when missing or
+    already terminal.
     """
+    verify_owned_execution_for_write(session, ownership)
+
     execution = session.get(Execution, execution_id)
     if execution is None or execution.status in _TERMINAL_EXECUTION_STATUSES:
         return False
@@ -113,6 +128,7 @@ def _finalize_execution(
     now = datetime.now(UTC)
     execution.status = status
     execution.completed_at = now
+    execution.lease_expires_at = None
     if execution.started_at is None:
         execution.started_at = now
     if extra_metadata:
@@ -184,6 +200,93 @@ def _finalize_execution(
 
     session.commit()
     return True
+
+
+def _reconcile_cancelled_execution(
+    session: Session,
+    execution_id: uuid.UUID,
+    investigation_id: uuid.UUID,
+    *,
+    message: str = "Execution cancelled",
+) -> None:
+    """Close open stage, timeline, and investigation rows after API cancellation."""
+    execution = session.get(Execution, execution_id)
+    if execution is None or execution.status != ExecutionStatus.CANCELLED:
+        return
+
+    now = datetime.now(UTC)
+    if execution.completed_at is None:
+        execution.completed_at = now
+    execution.lease_expires_at = None
+
+    stage_rows = list(
+        session.scalars(select(ExecutionStage).where(ExecutionStage.execution_id == execution_id))
+    )
+    for stage in stage_rows:
+        if stage.status in (ExecutionStageStatus.PENDING, ExecutionStageStatus.RUNNING):
+            stage.status = ExecutionStageStatus.SKIPPED
+            stage.completed_at = now
+            if stage.started_at:
+                stage.duration_ms = int((now - stage.started_at).total_seconds() * 1000)
+            stage.error_message = message
+
+    running_events = list(
+        session.scalars(
+            select(InvestigationTimeline).where(
+                InvestigationTimeline.execution_id == execution_id,
+                InvestigationTimeline.status == TimelineStatus.RUNNING,
+            )
+        )
+    )
+    for event in running_events:
+        event.status = TimelineStatus.FAILURE
+
+    investigation = session.get(Investigation, investigation_id)
+    if investigation is not None and investigation.status != InvestigationStatus.CANCELLED:
+        investigation.status = InvestigationStatus.CANCELLED
+
+    session.commit()
+
+
+async def _lease_heartbeat_loop(
+    ownership: ExecutionOwnershipContext,
+    *,
+    interval_seconds: float,
+    lease_ttl_seconds: float,
+    ownership_lost_event: asyncio.Event,
+) -> None:
+    """Periodically extend the lease using an isolated DB session per tick."""
+    while not ownership_lost_event.is_set():
+        await asyncio.sleep(interval_seconds)
+
+        def _renew() -> bool:
+            with session_scope() as db:
+                repo = ExecutionRepository(db)
+                return (
+                    repo.renew_lease(
+                        ownership,
+                        lease_ttl_seconds=lease_ttl_seconds,
+                    )
+                    is not None
+                )
+
+        try:
+            still_owned = await asyncio.to_thread(_renew)
+        except Exception:
+            logger.exception(
+                "lease_heartbeat_error",
+                execution_id=str(ownership.execution_id),
+            )
+            continue
+
+        if not still_owned:
+            logger.warning(
+                "lease_heartbeat_ownership_lost",
+                execution_id=str(ownership.execution_id),
+                ownership_version=ownership.ownership_version,
+            )
+            ownership_lost_event.set()
+            return
 
 
 def _reconcile_completed_pipeline(
@@ -295,9 +398,14 @@ async def retrieval_job(
 
     _metrics = _get_metrics()
 
+    settings = get_settings()
     attempt = ctx.get("job_try", 1)
     exec_id = str(execution_id)
     inv_id = str(investigation_id)
+    owner_token = generate_owner_token()
+    ownership: ExecutionOwnershipContext | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
+    ownership_lost_event = asyncio.Event()
 
     set_worker_context(
         WorkerContext(
@@ -312,6 +420,7 @@ async def retrieval_job(
         "retrieval_job_started",
         attempt=attempt,
         query=query,
+        owner_token=owner_token,
     )
 
     session: Session = SessionLocal()
@@ -324,7 +433,7 @@ async def retrieval_job(
         artifact_service = ArtifactService(session)
         paper_service = PaperService(session)
         validation_service = ValidationService()
-        llm_provider = ProviderFactory.create(get_settings().LLM_PROVIDER)
+        llm_provider = ProviderFactory.create(settings.LLM_PROVIDER)
         extraction_service = ExtractionService(
             session=session,
             llm_provider=llm_provider,
@@ -340,11 +449,7 @@ async def retrieval_job(
             logger.error("execution_not_found", execution_id=exec_id)
             return None
 
-        if execution.status in (
-            ExecutionStatus.COMPLETED,
-            ExecutionStatus.FAILED,
-            ExecutionStatus.CANCELLED,
-        ):
+        if execution.status in _TERMINAL_EXECUTION_STATUSES:
             logger.info(
                 "execution_already_terminal",
                 execution_id=exec_id,
@@ -352,12 +457,7 @@ async def retrieval_job(
             )
             return None
 
-        # Pre-load investigation — reused later to avoid a second query
-        investigation = InvestigationRepository(session).get_by_id(investigation_id)
-
         # ── Reconcile a crash between pipeline finish and terminal-marking ──
-        # Only fires when the *entire* expected stage set is recorded and
-        # terminal; a partially-recorded pipeline is resumed below.
         reconciled = _reconcile_completed_pipeline(
             session, stage_service, execution_id, investigation_id
         )
@@ -370,15 +470,35 @@ async def retrieval_job(
                 _metrics.investigation_completed_total.inc()
             return None
 
-        # ── Mark RUNNING (only while still PENDING) ──────────────
-        if execution.status == ExecutionStatus.PENDING:
-            execution_service.update_execution(
-                execution_id,
-                UpdateExecutionRequest(status=ExecutionStatus.RUNNING),
+        # ── Atomic ownership claim (prevents concurrent workers) ─
+        was_pending = execution.status == ExecutionStatus.PENDING
+        ownership = execution_service.claim_execution(
+            execution_id,
+            owner_token=owner_token,
+            lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
+        )
+        if ownership is None:
+            logger.warning(
+                "execution_claim_skipped",
+                execution_id=exec_id,
+                owner_token=owner_token,
             )
+            return None
+
+        # Bind ownership fence across all persistent services
+        stage_service.set_ownership(ownership)
+        artifact_service.set_ownership(ownership)
+        paper_service.set_ownership(ownership)
+        extraction_service.set_ownership(ownership)
+        analysis_service.set_ownership(ownership)
+        gap_detection_service.set_ownership(ownership)
+        timeline_service.set_ownership(ownership)
+
+        investigation = InvestigationRepository(session).get_by_id(investigation_id)
+
+        if was_pending and ownership.attempt_number == 1:
             if investigation is not None:
                 investigation.status = InvestigationStatus.RETRIEVING
-            # Batch timeline event creation — flush once instead of per-event
             for event_data in [
                 (TimelineStage.RETRIEVING, TimelineStatus.RUNNING, "Paper retrieval started"),
                 (TimelineStage.VALIDATING, TimelineStatus.RUNNING, "Validation started"),
@@ -394,20 +514,23 @@ async def retrieval_job(
                 )
             session.commit()
 
-            # ── Write worker metadata ────────────────────────────
-            job_id = ctx.get("job_id", "")
-            queue_name = "arq:default"
-            execution_service.update_metadata(
-                execution_id,
-                {
-                    "worker_hostname": socket.gethostname(),
-                    "worker_pid": os.getpid(),
-                    "job_id": job_id,
-                    "queue_name": queue_name,
-                },
-            )
+        job_id = ctx.get("job_id", "")
+        queue_name = "arq:default"
+        execution_service.update_metadata(
+            execution_id,
+            {
+                "worker_hostname": socket.gethostname(),
+                "worker_pid": os.getpid(),
+                "job_id": job_id,
+                "queue_name": queue_name,
+                "owner_token": ownership.owner_token,
+                "ownership_version": ownership.ownership_version,
+                "attempt_number": ownership.attempt_number,
+            },
+            ownership=ownership,
+        )
 
-        # ── Build pipeline ───────────────────────────────────────
+        # ── Build pipeline & start heartbeat ─────────────────────
         context = PipelineContext(
             investigation_id=investigation_id,
             execution_id=execution_id,
@@ -415,6 +538,7 @@ async def retrieval_job(
         context.set_metadata("query", query)
         context.set_metadata("paper_limit", paper_limit)
         context.set_metadata("timeline_stage", "retrieving")
+        context.set_metadata("ownership_version", ownership.ownership_version)
 
         definition = registry.get_pipeline(
             "retrieval",
@@ -431,9 +555,54 @@ async def retrieval_job(
             paper_repository=paper_repository,
         )
 
-        # ── Execute ──────────────────────────────────────────────
+        def _guard_execution() -> None:
+            if ownership_lost_event.is_set():
+                raise StaleOwnershipError(
+                    execution_id,
+                    owner_token=ownership.owner_token,
+                    expected_version=ownership.ownership_version,
+                    reason="heartbeat_lost",
+                )
+            with session_scope() as guard_db:
+                if is_execution_cancelled(guard_db, execution_id):
+                    raise ExecutionCancelledError(execution_id)
+                verify_owned_execution_for_write(guard_db, ownership)
+
+        heartbeat_task = asyncio.create_task(
+            _lease_heartbeat_loop(
+                ownership,
+                interval_seconds=settings.WORKER_HEARTBEAT_INTERVAL_SECONDS,
+                lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
+                ownership_lost_event=ownership_lost_event,
+            )
+        )
+
+        # ── Execute (cancel pipeline immediately if lease is lost) ─
         start = datetime.now(UTC)
-        final_context = await definition.run(context)
+        pipeline_task = asyncio.create_task(definition.run(context, guard_fn=_guard_execution))
+        lost_wait_task = asyncio.create_task(ownership_lost_event.wait())
+        done, pending = await asyncio.wait(
+            {pipeline_task, lost_wait_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if lost_wait_task in done and pipeline_task in pending:
+            pipeline_task.cancel()
+            try:
+                await pipeline_task
+            except asyncio.CancelledError:
+                pass
+            raise StaleOwnershipError(
+                execution_id,
+                owner_token=ownership.owner_token,
+                expected_version=ownership.ownership_version,
+                reason="heartbeat_lost_during_stage",
+            )
+        lost_wait_task.cancel()
+        try:
+            await lost_wait_task
+        except asyncio.CancelledError:
+            pass
+        final_context = await pipeline_task
         elapsed = (datetime.now(UTC) - start).total_seconds()
 
         # ── Handle result ────────────────────────────────────────
@@ -444,6 +613,7 @@ async def retrieval_job(
                 investigation_id,
                 ExecutionStatus.FAILED,
                 message="Retrieval failed",
+                ownership=ownership,
             )
             _metrics.worker_jobs_failed_total.inc()
             _metrics.investigation_failed_total.inc()
@@ -463,6 +633,7 @@ async def retrieval_job(
             execution_service.update_metadata(
                 execution_id,
                 {"retrieval_metrics": retrieval_metrics},
+                ownership=ownership,
             )
         else:
             logger.warning(
@@ -480,6 +651,7 @@ async def retrieval_job(
             ExecutionStatus.COMPLETED,
             message="Investigation completed",
             extra_metadata={"partial": True} if partial else None,
+            ownership=ownership,
         )
 
         # Launch background embedding generation (non-blocking, runs in thread pool)
@@ -511,6 +683,26 @@ async def retrieval_job(
         )
         return None
 
+    except ExecutionCancelledError:
+        session.rollback()
+        logger.info("retrieval_job_cancelled", execution_id=exec_id, investigation_id=inv_id)
+        try:
+            _reconcile_cancelled_execution(session, execution_id, investigation_id)
+        except Exception:
+            logger.exception("failed_to_reconcile_cancelled_execution", execution_id=exec_id)
+        return None
+
+    except StaleOwnershipError as exc:
+        session.rollback()
+        logger.warning(
+            "worker_fenced_out",
+            execution_id=exec_id,
+            reason=exc.reason,
+            expected_version=exc.expected_version,
+            actual_version=exc.actual_version,
+        )
+        return None
+
     except PipelineException as exc:
         session.rollback()
         logger.error(
@@ -526,7 +718,10 @@ async def retrieval_job(
                 investigation_id,
                 ExecutionStatus.FAILED,
                 message=f"Pipeline configuration error: {exc}",
+                ownership=ownership,
             )
+        except (StaleOwnershipError, ExecutionCancelledError):
+            session.rollback()
         except Exception:
             logger.exception("failed_to_finalize_pipeline_error", execution_id=exec_id)
         _metrics.worker_jobs_failed_total.inc()
@@ -548,7 +743,10 @@ async def retrieval_job(
                 investigation_id,
                 ExecutionStatus.FAILED,
                 message="Data integrity error while persisting results",
+                ownership=ownership,
             )
+        except (StaleOwnershipError, ExecutionCancelledError):
+            session.rollback()
         except Exception:
             logger.exception("failed_to_finalize_integrity_error", execution_id=exec_id)
         _metrics.worker_jobs_failed_total.inc()
@@ -573,7 +771,10 @@ async def retrieval_job(
                     investigation_id,
                     ExecutionStatus.FAILED,
                     message=f"Pipeline failed after {attempt} attempts: {type(exc).__name__}",
+                    ownership=ownership,
                 )
+            except (StaleOwnershipError, ExecutionCancelledError):
+                session.rollback()
             except Exception:
                 logger.exception("failed_to_finalize_permanent_failure", execution_id=exec_id)
             logger.error(
@@ -584,6 +785,20 @@ async def retrieval_job(
             return None
 
         delay = 2 ** (attempt - 1) * 5
+        if ownership is not None:
+            try:
+                staged = ExecutionRepository(session).stage_for_requeue(
+                    execution_id,
+                    expected_version=ownership.ownership_version,
+                    grace_seconds=delay + settings.WORKER_LEASE_TTL_SECONDS,
+                )
+                if staged:
+                    session.commit()
+                else:
+                    session.rollback()
+            except Exception:
+                session.rollback()
+                logger.exception("failed_to_release_lease_for_retry", execution_id=exec_id)
         logger.warning(
             "retrieval_job_scheduling_retry",
             execution_id=exec_id,
@@ -593,6 +808,13 @@ async def retrieval_job(
         raise Retry(defer=delay)
 
     finally:
+        ownership_lost_event.set()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
         await retrieval_service.aclose()
         clear_worker_context()
         session.close()

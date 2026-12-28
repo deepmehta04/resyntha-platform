@@ -10,7 +10,7 @@ pipeline graph (stages, their inputs/outputs, metadata) without
 running it.
 """
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 from app.pipeline.context import PipelineContext
 from app.pipeline.exceptions import PipelineException
@@ -76,6 +76,7 @@ class PipelineDefinition:
         self,
         context: PipelineContext,
         retry_policy: RetryPolicy | None = None,
+        guard_fn: Callable[[], Awaitable[None] | None] | None = None,
     ) -> PipelineContext:
         """Validate and execute the pipeline, returning the final context.
 
@@ -88,5 +89,6 @@ class PipelineDefinition:
             stages=self._stages,
             retry_policy=retry_policy,
             stage_recorder=self._stage_recorder,
+            guard_fn=guard_fn,
         )
         return await runner.run(context)

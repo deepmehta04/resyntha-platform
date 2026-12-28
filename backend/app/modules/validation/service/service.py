@@ -3,6 +3,11 @@ validated paper results."""
 
 from datetime import UTC, datetime
 
+from app.contracts import (
+    EvidenceValidationInput,
+    EvidenceValidationOutput,
+    StageOutcomeStatus,
+)
 from app.modules.retrieval.domain.paper import Paper
 from app.modules.validation.domain.validated_paper import (
     ValidatedPaper,
@@ -128,6 +133,35 @@ class ValidationService:
         return ValidationResultResponse(
             summary=summary,
             validated_papers=[v.model_dump() for v in validated],
+        )
+
+    def validate_contract(
+        self,
+        request: EvidenceValidationInput,
+    ) -> EvidenceValidationOutput:
+        """Execute deterministic validation returning ``EvidenceValidationOutput``."""
+        result = self.validate_papers(list(request.papers))
+        validated_models = [ValidatedPaper.model_validate(item) for item in result.validated_papers]
+        partial = result.summary.invalid > 0 and (result.summary.valid + result.summary.warning > 0)
+        if result.summary.total_papers == 0:
+            outcome = StageOutcomeStatus.SKIPPED
+        elif partial:
+            outcome = StageOutcomeStatus.PARTIAL_SUCCESS
+        elif result.summary.invalid == result.summary.total_papers:
+            outcome = StageOutcomeStatus.FAILED
+        else:
+            outcome = StageOutcomeStatus.SUCCESS
+
+        return EvidenceValidationOutput(
+            status=outcome,
+            partial_success=partial,
+            validated_papers=validated_models,
+            total_papers=result.summary.total_papers,
+            valid_count=result.summary.valid,
+            warning_count=result.summary.warning,
+            invalid_count=result.summary.invalid,
+            duplicate_count=result.summary.duplicates,
+            average_score=result.summary.average_score,
         )
 
     def _compute_score_and_status(

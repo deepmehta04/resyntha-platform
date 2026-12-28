@@ -14,13 +14,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.modules.artifact.domain.models import Artifact, ArtifactStatus, ArtifactType
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    verify_owned_execution_for_write,
+)
 
 
 class ArtifactRepository:
     """Persistence gateway for ``Artifact`` aggregates."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
         self._session = session
+        self._ownership = ownership
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._ownership = ownership
 
     def _dialect_name(self) -> str | None:
         try:
@@ -80,7 +93,12 @@ class ArtifactRepository:
         )
         return int(self._session.scalar(stmt) or 0)
 
-    def upsert_for_execution(self, artifact: Artifact) -> Artifact:
+    def upsert_for_execution(
+        self,
+        artifact: Artifact,
+        *,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> Artifact:
         """Idempotently persist or update an artifact for an execution.
 
         - Same ``(investigation_id, execution_id, artifact_type, subtype)``:
@@ -90,11 +108,13 @@ class ArtifactRepository:
           increasing ``version`` for ``(investigation_id, artifact_type, subtype)``
           so re-runs create a new revision without overwriting earlier artifacts.
 
-        On PostgreSQL, acquires a transaction-scoped advisory lock keyed by
-        ``(investigation_id, artifact_type, subtype)`` to serialize version
-        allocation across concurrent runs and executes atomic ``INSERT ... ON
-        CONFLICT DO UPDATE`` against ``uq_artifacts_investigation_execution_type_subtype``.
+        When an ``ExecutionOwnershipContext`` is bound (via parameter or
+        repository state), verifies row-level ownership (``FOR UPDATE``) inside
+        the same transaction before mutating ``artifacts``.
         """
+        effective_ownership = ownership or self._ownership
+        verify_owned_execution_for_write(self._session, effective_ownership)
+
         subtype = artifact.subtype or "default"
         artifact.subtype = subtype
         status_value = artifact.status or ArtifactStatus.PENDING

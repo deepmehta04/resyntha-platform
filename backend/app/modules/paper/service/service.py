@@ -6,6 +6,10 @@ from collections.abc import Sequence
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    verify_owned_execution_for_write,
+)
 from app.modules.paper.domain.models import InvestigationPaper, Paper, PaperSource
 from app.modules.paper.repository.repository import PaperRepository
 from app.modules.retrieval.domain.paper import Paper as PaperDTO
@@ -17,9 +21,18 @@ logger = get_logger(__name__)
 class PaperService:
     """Encapsulates paper persistence business logic."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
         self._repository = PaperRepository(session)
         self._session = session
+        self._ownership = ownership
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._ownership = ownership
 
     def persist_retrieved_papers(
         self,
@@ -49,6 +62,7 @@ class PaperService:
         title_map = self._repository.batch_get_by_titles(titles) if titles else {}
 
         try:
+            verify_owned_execution_for_write(self._session, self._ownership)
             for rank, paper in enumerate(papers):
                 db_paper = doi_map.get(paper.doi or "") or title_map.get(paper.title)
                 if db_paper is None:
