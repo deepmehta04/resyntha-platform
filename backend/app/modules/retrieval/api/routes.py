@@ -1,5 +1,6 @@
 """Retrieval endpoints."""
 
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -7,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
+from app.database.session import session_scope
 from app.modules.execution.domain.models import ExecutionStatus
 from app.modules.execution.schemas.request import (
     CreateExecutionRequest,
@@ -36,7 +38,6 @@ logger = get_logger(__name__)
 async def retrieve_papers(
     investigation_id: uuid.UUID,
     body: RetrieveRequest,
-    db: Session = Depends(get_db),
 ) -> RetrievalAcceptedResponse:
     """Enqueue a retrieval pipeline job and return immediately.
 
@@ -50,33 +51,41 @@ async def retrieve_papers(
         query=body.query,
     )
 
-    investigation_service = InvestigationService(db)
-    investigation = investigation_service.get_investigation(investigation_id)
-    if investigation is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    def _prepare_execution():
+        with session_scope() as db:
+            investigation_service = InvestigationService(db)
+            investigation = investigation_service.get_investigation(investigation_id)
+            if investigation is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    execution_service = ExecutionService(db)
+            execution_service = ExecutionService(db)
 
-    # Prevent duplicate concurrent retrievals.
-    if execution_service.has_active_execution(investigation_id):
-        executions = execution_service.list_executions(investigation_id)
-        existing = executions[0] if executions else None
-        logger.warning(
-            "retrieval_already_running",
-            investigation_id=str(investigation_id),
-            existing_execution_id=str(existing.id) if existing else None,
-        )
-        return RetrievalAcceptedResponse(
-            execution_id=existing.id if existing else uuid.uuid4(),
-            status="already_running",
-            message="A retrieval is already running for this investigation.",
-        )
+            # Prevent duplicate concurrent retrievals.
+            if execution_service.has_active_execution(investigation_id):
+                executions = execution_service.list_executions(investigation_id)
+                existing = executions[0] if executions else None
+                logger.warning(
+                    "retrieval_already_running",
+                    investigation_id=str(investigation_id),
+                    existing_execution_id=str(existing.id) if existing else None,
+                )
+                return None, RetrievalAcceptedResponse(
+                    execution_id=existing.id if existing else uuid.uuid4(),
+                    status="already_running",
+                    message="A retrieval is already running for this investigation.",
+                )
 
-    # Create execution in PENDING — worker transitions to RUNNING.
-    execution = execution_service.create_execution(
-        investigation_id,
-        CreateExecutionRequest(trigger="manual"),
-    )
+            # Create execution in PENDING — worker transitions to RUNNING.
+            created = execution_service.create_execution(
+                investigation_id,
+                CreateExecutionRequest(trigger="manual"),
+            )
+            return created, None
+
+    execution, already_running_resp = await asyncio.to_thread(_prepare_execution)
+    if already_running_resp is not None:
+        return already_running_resp
+    assert execution is not None
 
     try:
         await enqueue_retrieval(
@@ -96,14 +105,22 @@ async def retrieve_papers(
             execution_id=str(execution.id),
             investigation_id=str(investigation_id),
         )
-        execution_service.update_metadata(
-            execution.id,
-            {"error": f"Failed to enqueue retrieval job: {type(exc).__name__}"},
-        )
-        execution_service.update_execution(
-            execution.id,
-            UpdateExecutionRequest(status=ExecutionStatus.FAILED),
-        )
+
+        err_type = type(exc).__name__
+
+        def _mark_enqueue_failed() -> None:
+            with session_scope() as db:
+                execution_service = ExecutionService(db)
+                execution_service.update_metadata(
+                    execution.id,
+                    {"error": f"Failed to enqueue retrieval job: {err_type}"},
+                )
+                execution_service.update_execution(
+                    execution.id,
+                    UpdateExecutionRequest(status=ExecutionStatus.FAILED),
+                )
+
+        await asyncio.to_thread(_mark_enqueue_failed)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not enqueue the retrieval job. Please try again.",
@@ -125,7 +142,7 @@ async def retrieve_papers(
     "/investigations/{investigation_id}/papers",
     response_model=list[PersistedPaperResponse],
 )
-async def list_papers(
+def list_papers(
     investigation_id: uuid.UUID,
     db: Session = Depends(get_db),
 ) -> list[PersistedPaperResponse]:

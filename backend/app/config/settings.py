@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     SECRET_KEY: str = ""
     SECURITY_HEADERS_ENABLED: bool = True
     REQUEST_TIMEOUT_SECONDS: float = 30.0
+    STREAM_IDLE_TIMEOUT_SECONDS: float = 120.0
+    STREAM_OVERALL_TIMEOUT_SECONDS: float = 300.0
     MAX_REQUEST_SIZE: int = 1_048_576  # 1 MB – general request body
     MAX_JSON_SIZE: int = 1_048_576  # 1 MB – JSON bodies
     MAX_UPLOAD_SIZE: int = 10_485_760  # 10 MB – file uploads
@@ -179,6 +181,19 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def normalize_database_url(cls, v: object) -> object:
+        """Ensure bare PostgreSQL URLs use the installed ``psycopg`` driver."""
+        if not isinstance(v, str):
+            return v
+        stripped = v.strip()
+        if stripped.startswith("postgres://"):
+            return "postgresql+psycopg://" + stripped[len("postgres://") :]
+        if stripped.startswith("postgresql://"):
+            return "postgresql+psycopg://" + stripped[len("postgresql://") :]
+        return stripped
 
     @field_validator("ENVIRONMENT", mode="before")
     @classmethod

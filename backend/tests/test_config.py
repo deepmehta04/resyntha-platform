@@ -280,6 +280,34 @@ class TestSettingsValidation:
         with pytest.raises(ConfigurationError, match="DATABASE_URL"):
             validate_settings(settings)
 
+    def test_bare_postgresql_urls_normalize_to_psycopg(self) -> None:
+        s1 = _settings(
+            DATABASE_URL="postgresql://user:pass@ep-host.neon.tech/neondb?sslmode=require"
+        )
+        s2 = _settings(DATABASE_URL="postgres://user:pass@host:5432/db")
+        s3 = _settings(DATABASE_URL="postgresql+psycopg://user:pass@host:5432/db")
+        assert s1.DATABASE_URL.startswith("postgresql+psycopg://")
+        assert s2.DATABASE_URL.startswith("postgresql+psycopg://")
+        assert s3.DATABASE_URL == "postgresql+psycopg://user:pass@host:5432/db"
+
+    def test_build_engine_kwargs_sqlite_vs_postgres(self) -> None:
+        from app.database.session import build_engine_kwargs
+
+        sqlite_kwargs = build_engine_kwargs(_settings(DATABASE_URL="sqlite:///./test.db"))
+        assert sqlite_kwargs == {
+            "connect_args": {"check_same_thread": False},
+            "pool_pre_ping": True,
+        }
+        assert "pool_size" not in sqlite_kwargs
+        assert "max_overflow" not in sqlite_kwargs
+
+        pg_kwargs = build_engine_kwargs(
+            _settings(DATABASE_URL="postgresql://user:pass@host:5432/db")
+        )
+        assert "pool_size" in pg_kwargs
+        assert "max_overflow" in pg_kwargs
+        assert pg_kwargs["pool_pre_ping"] is True
+
 
 class TestParseRetrievalProviders:
     def test_parse_comma_separated(self) -> None:

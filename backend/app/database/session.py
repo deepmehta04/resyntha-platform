@@ -6,20 +6,38 @@ Creates a single ``Engine`` with connection pooling and a
 and by health-check routines.
 """
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
-from app.config import get_settings
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import Settings, get_settings
+
+
+def build_engine_kwargs(settings: Settings) -> dict[str, Any]:
+    """Return dialect-appropriate keyword arguments for ``create_engine``."""
+    url = settings.DATABASE_URL
+    if url.startswith("sqlite"):
+        return {
+            "connect_args": {"check_same_thread": False},
+            "pool_pre_ping": True,
+        }
+    return {
+        "pool_size": settings.DB_POOL_SIZE,
+        "max_overflow": settings.DB_MAX_OVERFLOW,
+        "pool_timeout": settings.DB_POOL_TIMEOUT,
+        "pool_recycle": settings.DB_POOL_RECYCLE,
+        "pool_pre_ping": True,
+    }
+
 
 settings = get_settings()
 
 engine = create_engine(
     settings.DATABASE_URL,
-    pool_size=settings.DB_POOL_SIZE,
-    max_overflow=settings.DB_MAX_OVERFLOW,
-    pool_timeout=settings.DB_POOL_TIMEOUT,
-    pool_recycle=settings.DB_POOL_RECYCLE,
-    pool_pre_ping=True,
+    **build_engine_kwargs(settings),
 )
 
 SessionLocal = sessionmaker(
@@ -27,3 +45,17 @@ SessionLocal = sessionmaker(
     autocommit=False,
     autoflush=False,
 )
+
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    """Own a synchronous SQLAlchemy session for one complete unit of work."""
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()

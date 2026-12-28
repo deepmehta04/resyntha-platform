@@ -37,13 +37,13 @@ def _get_stage_service(db: Session = Depends(get_db)) -> ExecutionStageService:
     response_model=ExecutionResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_execution(
+def create_execution(
     investigation_id: uuid.UUID,
     body: CreateExecutionRequest,
     service: ExecutionService = Depends(_get_service),
 ) -> ExecutionResponse:
     """Create a new execution for an investigation."""
-    if service.has_active_execution(str(investigation_id)):
+    if service.has_active_execution(investigation_id):
         logger.warning(
             "execution_conflict",
             investigation_id=str(investigation_id),
@@ -65,7 +65,7 @@ async def create_execution(
     "/investigations/{investigation_id}/executions",
     response_model=list[ExecutionResponse],
 )
-async def list_executions(
+def list_executions(
     investigation_id: uuid.UUID,
     service: ExecutionService = Depends(_get_service),
 ) -> list[ExecutionResponse]:
@@ -78,7 +78,7 @@ async def list_executions(
     "/executions/{execution_id}",
     response_model=ExecutionResponse,
 )
-async def get_execution(
+def get_execution(
     execution_id: uuid.UUID,
     service: ExecutionService = Depends(_get_service),
 ) -> ExecutionResponse:
@@ -95,7 +95,7 @@ async def get_execution(
     "/executions/{execution_id}",
     response_model=ExecutionResponse,
 )
-async def update_execution(
+def update_execution(
     execution_id: uuid.UUID,
     body: UpdateExecutionRequest,
     service: ExecutionService = Depends(_get_service),
@@ -113,7 +113,7 @@ async def update_execution(
     "/executions/{execution_id}/stages",
     response_model=list[ExecutionStageResponse],
 )
-async def list_stages(
+def list_stages(
     execution_id: uuid.UUID,
     service: ExecutionStageService = Depends(_get_stage_service),
 ) -> list[ExecutionStageResponse]:

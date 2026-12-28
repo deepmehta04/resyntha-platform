@@ -111,6 +111,10 @@ def validate_settings(settings: Settings) -> None:
     # --- Request timeouts ---
     if settings.REQUEST_TIMEOUT_SECONDS <= 0:
         errors.append("REQUEST_TIMEOUT_SECONDS must be greater than 0")
+    if settings.STREAM_IDLE_TIMEOUT_SECONDS <= 0:
+        errors.append("STREAM_IDLE_TIMEOUT_SECONDS must be greater than 0")
+    if settings.STREAM_OVERALL_TIMEOUT_SECONDS <= 0:
+        errors.append("STREAM_OVERALL_TIMEOUT_SECONDS must be greater than 0")
 
     # --- Request size limits ---
     if settings.MAX_REQUEST_SIZE <= 0:

@@ -9,9 +9,10 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.cache import cached
+from app.database.dependencies import run_with_scoped_service
 from app.modules.artifact.domain.models import ArtifactType
 from app.modules.artifact.service.service import ArtifactService
 from app.modules.intelligence.api.dependencies import (
@@ -98,13 +99,25 @@ def _json_to_landscape(content: dict[str, Any]) -> LandscapeResponse:
 @cached("landscape:{investigation_id}", ttl=1800)
 async def get_landscape(
     investigation_id: uuid.UUID,
-    inv_service: InvestigationService = Depends(get_investigation_service),
-    art_service: ArtifactService = Depends(get_artifact_service),
+    request: Request,
 ) -> LandscapeResponse:
     """Return the full research landscape as a strongly typed model."""
-    _verify_investigation(investigation_id, inv_service)
-    content = _load_json_content(investigation_id, art_service)
-    result = _json_to_landscape(content)
+    app = request.scope.get("app")
+    overrides = getattr(app, "dependency_overrides", {}) or {}
+    art_override = overrides.get(get_artifact_service)
+
+    def _load(inv_svc: InvestigationService) -> LandscapeResponse:
+        _verify_investigation(investigation_id, inv_svc)
+        art_svc = art_override() if art_override is not None else ArtifactService(inv_svc._session)
+        content = _load_json_content(investigation_id, art_svc)
+        return _json_to_landscape(content)
+
+    result = await run_with_scoped_service(
+        request,
+        get_investigation_service,
+        InvestigationService,
+        _load,
+    )
     logger.info("landscape_retrieved", id=str(investigation_id))
     return result
 
@@ -113,7 +126,7 @@ async def get_landscape(
     "/landscape/markdown",
     response_model=MarkdownResponse,
 )
-async def get_landscape_markdown(
+def get_landscape_markdown(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -128,7 +141,7 @@ async def get_landscape_markdown(
 @router.get(
     "/landscape/json",
 )
-async def get_landscape_json(
+def get_landscape_json(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -147,7 +160,7 @@ async def get_landscape_json(
     "/overview",
     response_model=OverviewSectionResponse,
 )
-async def get_overview(
+def get_overview(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -164,7 +177,7 @@ async def get_overview(
     "/institutions",
     response_model=InstitutionSectionResponse,
 )
-async def get_institutions(
+def get_institutions(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -181,7 +194,7 @@ async def get_institutions(
     "/methodologies",
     response_model=MethodologySectionResponse,
 )
-async def get_methodologies(
+def get_methodologies(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -198,7 +211,7 @@ async def get_methodologies(
     "/technologies",
     response_model=TechnologySectionResponse,
 )
-async def get_technologies(
+def get_technologies(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -215,7 +228,7 @@ async def get_technologies(
     "/datasets",
     response_model=DatasetSectionResponse,
 )
-async def get_datasets(
+def get_datasets(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -232,7 +245,7 @@ async def get_datasets(
     "/temporal",
     response_model=TemporalSectionResponse,
 )
-async def get_temporal(
+def get_temporal(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -249,7 +262,7 @@ async def get_temporal(
     "/collaborations",
     response_model=CollaborationSectionResponse,
 )
-async def get_collaborations(
+def get_collaborations(
     investigation_id: uuid.UUID,
     inv_service: InvestigationService = Depends(get_investigation_service),
     art_service: ArtifactService = Depends(get_artifact_service),
@@ -272,11 +285,25 @@ async def get_collaborations(
 @cached("graph:{investigation_id}", ttl=1800)
 async def get_graph(
     investigation_id: uuid.UUID,
-    inv_service: InvestigationService = Depends(get_investigation_service),
-    graph_service: GraphApiService = Depends(get_graph_service),
+    request: Request,
 ) -> GraphDTO:
     """Return the research knowledge graph for the investigation."""
-    _verify_investigation(investigation_id, inv_service)
-    result = graph_service.get_graph(investigation_id)
+    app = request.scope.get("app")
+    overrides = getattr(app, "dependency_overrides", {}) or {}
+    graph_override = overrides.get(get_graph_service)
+
+    def _build(inv_svc: InvestigationService) -> GraphDTO:
+        _verify_investigation(investigation_id, inv_svc)
+        graph_svc = (
+            graph_override() if graph_override is not None else GraphApiService(inv_svc._session)
+        )
+        return graph_svc.get_graph(investigation_id)
+
+    result = await run_with_scoped_service(
+        request,
+        get_investigation_service,
+        InvestigationService,
+        _build,
+    )
     logger.info("graph_retrieved", id=str(investigation_id))
     return result
