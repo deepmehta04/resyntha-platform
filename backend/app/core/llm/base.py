@@ -27,6 +27,18 @@ class LLMUsage(BaseModel):
     model: str = ""
 
 
+class LLMCapabilities(BaseModel):
+    """Declared feature and safety capabilities for an LLM provider."""
+
+    supports_native_json_schema: bool = False
+    supports_json_mode: bool = False
+    supports_tool_calling: bool = False
+    supports_streaming: bool = True
+    min_structured_max_tokens: int = 128
+    default_max_tokens: int = 4096
+    request_timeout_seconds: float = 180.0
+
+
 class BaseLLMProvider(ABC):
     """Abstract LLM provider.
 
@@ -39,6 +51,11 @@ class BaseLLMProvider(ABC):
     def provider_name(self) -> str:
         """Return the short provider identifier (e.g. ``"groq"``)."""
         return type(self).__name__.lower().replace("provider", "")
+
+    @property
+    def capabilities(self) -> LLMCapabilities:
+        """Return declared capabilities for this provider."""
+        return LLMCapabilities()
 
     @abstractmethod
     async def generate_structured(

@@ -18,7 +18,7 @@ from groq import APIError, APITimeoutError, AsyncGroq, RateLimitError
 from pydantic import BaseModel, ValidationError
 
 from app.config import get_settings
-from app.core.llm.base import BaseLLMProvider, LLMUsage
+from app.core.llm.base import BaseLLMProvider, LLMCapabilities, LLMUsage
 from app.core.llm.exceptions import (
     LLMAPIError,
     LLMParsingError,
@@ -42,6 +42,20 @@ class GroqProvider(BaseLLMProvider):
         settings = get_settings()
         self._model = model or settings.LLM_MODEL
         self._client = AsyncGroq(api_key=api_key or settings.GROQ_API_KEY)
+
+    @property
+    def capabilities(self) -> LLMCapabilities:
+        return LLMCapabilities(
+            supports_native_json_schema=True,
+            supports_json_mode=True,
+            supports_tool_calling=True,
+            supports_streaming=True,
+            # Reasoning models such as openai/gpt-oss-120b spend internal
+            # reasoning tokens before emitting JSON; verified live minimum.
+            min_structured_max_tokens=512,
+            default_max_tokens=4096,
+            request_timeout_seconds=180.0,
+        )
 
     async def generate_structured(
         self,

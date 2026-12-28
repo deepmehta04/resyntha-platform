@@ -11,6 +11,7 @@ before leaving the provider.
 
 import asyncio
 import json
+import random
 from collections.abc import AsyncIterator
 
 from openai import (
@@ -28,7 +29,7 @@ from openai import (
 from pydantic import BaseModel, ValidationError
 
 from app.config import get_settings
-from app.core.llm.base import BaseLLMProvider, LLMUsage
+from app.core.llm.base import BaseLLMProvider, LLMCapabilities, LLMUsage
 from app.core.llm.exceptions import (
     LLMAPIError,
     LLMParsingError,
@@ -52,6 +53,18 @@ class OpenAIProvider(BaseLLMProvider):
         settings = get_settings()
         self._model = model or settings.LLM_MODEL
         self._client = AsyncOpenAI(api_key=api_key or settings.OPENAI_API_KEY)
+
+    @property
+    def capabilities(self) -> LLMCapabilities:
+        return LLMCapabilities(
+            supports_native_json_schema=True,
+            supports_json_mode=True,
+            supports_tool_calling=True,
+            supports_streaming=True,
+            min_structured_max_tokens=128,
+            default_max_tokens=4096,
+            request_timeout_seconds=180.0,
+        )
 
     async def generate_structured(
         self,
@@ -96,10 +109,7 @@ class OpenAIProvider(BaseLLMProvider):
                 validated = response_model.model_validate(parsed)
                 return validated, usage_data
 
-            except LLMParsingError:
-                raise
-
-            except (ValidationError, json.JSONDecodeError) as exc:
+            except (ValidationError, json.JSONDecodeError, LLMParsingError) as exc:
                 last_error = exc
                 logger.warning(
                     "llm_validation_failure",
@@ -108,6 +118,9 @@ class OpenAIProvider(BaseLLMProvider):
                     error=str(exc)[:500],
                 )
                 if attempt < max_retries - 1:
+                    wait = min(2**attempt * 2, 60.0)
+                    jitter = random.uniform(0, 0.1 * wait)
+                    await asyncio.sleep(wait + jitter)
                     continue
                 raise
 
@@ -119,9 +132,13 @@ class OpenAIProvider(BaseLLMProvider):
                     model=self._model,
                     error=str(exc)[:200],
                 )
+                status_code = getattr(exc, "status_code", 500)
+                if status_code and 400 <= status_code < 500 and status_code not in (408, 429):
+                    raise LLMAPIError(f"Permanent OpenAI API error: {exc}") from exc
                 if attempt < max_retries - 1:
-                    wait = 2**attempt * 2
-                    await asyncio.sleep(wait)
+                    wait = min(2**attempt * 2, 60.0)
+                    jitter = random.uniform(0, 0.1 * wait)
+                    await asyncio.sleep(wait + jitter)
                     continue
                 if isinstance(exc, OpenAIRateLimitError):
                     raise LLMRateLimitError(
