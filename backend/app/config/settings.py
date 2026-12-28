@@ -168,6 +168,13 @@ class Settings(BaseSettings):
     RATE_LIMIT_WINDOW: int = 60
 
     # ------------------------------------------------------------------
+    # Worker ownership, leases, and recovery
+    # ------------------------------------------------------------------
+    WORKER_LEASE_TTL_SECONDS: float = 120.0
+    WORKER_HEARTBEAT_INTERVAL_SECONDS: float = 30.0
+    STALE_EXECUTION_RECOVERY_ENABLED: bool = True
+
+    # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
     METRICS_ENABLED: bool = True

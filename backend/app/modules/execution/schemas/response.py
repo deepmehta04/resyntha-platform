@@ -20,6 +20,11 @@ class ExecutionResponse(BaseModel):
     created_by: str | None
     started_at: datetime | None
     completed_at: datetime | None
+    owner_token: str | None = None
+    lease_expires_at: datetime | None = None
+    heartbeat_at: datetime | None = None
+    ownership_version: int = 0
+    attempt_number: int = 0
     created_at: datetime
     updated_at: datetime
     metadata: dict = Field(default={}, validation_alias="_metadata")

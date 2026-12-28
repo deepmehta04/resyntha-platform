@@ -75,10 +75,14 @@ async def retrieve_papers(
                     message="A retrieval is already running for this investigation.",
                 )
 
-            # Create execution in PENDING — worker transitions to RUNNING.
+            # Create execution in PENDING — worker claims and transitions to RUNNING.
             created = execution_service.create_execution(
                 investigation_id,
                 CreateExecutionRequest(trigger="manual"),
+                initial_metadata={
+                    "query": body.query,
+                    "paper_limit": body.paper_limit,
+                },
             )
             return created, None
 

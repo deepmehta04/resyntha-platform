@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.modules.execution.domain.models import (
@@ -13,6 +14,11 @@ from app.modules.execution.domain.models import (
     ExecutionStage,
     ExecutionStageStatus,
     ExecutionStatus,
+)
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    is_execution_cancelled,
+    verify_owned_execution_for_write,
 )
 from app.modules.execution.repository.repository import (
     ExecutionRepository,
@@ -83,17 +89,65 @@ class ExecutionService:
         self,
         investigation_id: uuid.UUID,
         request: CreateExecutionRequest,
+        *,
+        initial_metadata: dict | None = None,
     ) -> ExecutionResponse:
-        """Create a new execution in PENDING status."""
+        """Create a new execution in PENDING status.
+
+        Translates ``uq_executions_active_per_investigation`` integrity
+        conflicts into HTTP ``409 Conflict``.
+        """
         execution = Execution(
             investigation_id=investigation_id,
             status=ExecutionStatus.PENDING,
             trigger=request.trigger,
             created_by=request.created_by,
+            _metadata=dict(initial_metadata) if initial_metadata else {},
         )
-        saved = self._repository.create(execution)
-        self._session.commit()
+        try:
+            saved = self._repository.create(execution)
+            self._session.commit()
+        except IntegrityError as exc:
+            self._session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An execution is already in progress for this investigation",
+            ) from exc
         return ExecutionResponse.model_validate(saved)
+
+    def claim_execution(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        owner_token: str,
+        lease_ttl_seconds: float,
+        now: datetime | None = None,
+    ) -> ExecutionOwnershipContext | None:
+        """Atomically acquire or reclaim the worker lease for *execution_id*."""
+        return self._repository.claim_execution(
+            execution_id,
+            owner_token=owner_token,
+            lease_ttl_seconds=lease_ttl_seconds,
+            now=now,
+        )
+
+    def renew_lease(
+        self,
+        ownership: ExecutionOwnershipContext,
+        *,
+        lease_ttl_seconds: float,
+        now: datetime | None = None,
+    ) -> datetime | None:
+        """Extend the worker lease iff *ownership* still matches the DB row."""
+        return self._repository.renew_lease(
+            ownership,
+            lease_ttl_seconds=lease_ttl_seconds,
+            now=now,
+        )
+
+    def is_cancelled(self, execution_id: uuid.UUID) -> bool:
+        """Return ``True`` if the execution status in DB is ``CANCELLED``."""
+        return is_execution_cancelled(self._session, execution_id)
 
     def get_execution(
         self,
@@ -117,15 +171,21 @@ class ExecutionService:
         self,
         execution_id: uuid.UUID,
         request: UpdateExecutionRequest,
+        *,
+        ownership: ExecutionOwnershipContext | None = None,
     ) -> ExecutionResponse | None:
         """Update an execution's status.
 
         Automatically sets ``started_at`` when transitioning to RUNNING
-        and ``completed_at`` when transitioning to a terminal state
-        (COMPLETED, FAILED, CANCELLED).
+        and ``completed_at`` (while clearing ``lease_expires_at``) when
+        transitioning to a terminal state (COMPLETED, FAILED, CANCELLED).
+
+        When *ownership* is provided, verifies the active worker lease
+        before mutating the execution row.
 
         Returns ``None`` when the execution does not exist.
         """
+        verify_owned_execution_for_write(self._session, ownership)
         execution = self._repository.get_by_id(execution_id)
         if execution is None:
             return None
@@ -145,6 +205,7 @@ class ExecutionService:
                 execution.started_at = datetime.now(UTC)
             if request.status in _TERMINAL_STATUSES:
                 execution.completed_at = datetime.now(UTC)
+                execution.lease_expires_at = None
 
         updated = self._repository.update(execution)
         self._session.commit()
@@ -154,15 +215,18 @@ class ExecutionService:
         self,
         execution_id: uuid.UUID,
         metadata: dict,
+        *,
+        ownership: ExecutionOwnershipContext | None = None,
     ) -> bool:
         """Merge metadata into an execution's JSONB column.
 
         Returns ``True`` if the execution was found and updated.
         """
+        verify_owned_execution_for_write(self._session, ownership)
         execution = self._repository.get_by_id(execution_id)
         if execution is None:
             return False
-        current = execution._metadata or {}
+        current = dict(execution._metadata or {})
         current.update(metadata)
         execution._metadata = current
         self._repository.update(execution)
@@ -177,9 +241,18 @@ class ExecutionStageService:
     record stage lifecycle events without depending on SQLAlchemy.
     """
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
         self._repository = ExecutionStageRepository(session)
         self._session = session
+        self._ownership = ownership
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or replace the active worker ownership fence."""
+        self._ownership = ownership
 
     async def record_started(
         self,
@@ -197,6 +270,7 @@ class ExecutionStageService:
         execution's terminal state.
         """
         now = datetime.now(UTC)
+        verify_owned_execution_for_write(self._session, self._ownership)
         stage = self._repository.get_latest_stage(execution_id, stage_name)
         if stage is None:
             stage = ExecutionStage(
@@ -236,6 +310,7 @@ class ExecutionStageService:
         ``PARTIAL_SUCCESS`` and the metadata is persisted in the
         stage's JSONB column.
         """
+        verify_owned_execution_for_write(self._session, self._ownership)
         stage = self._repository.get_active_stage(execution_id, stage_name)
         if stage is None:
             logger.warning(
@@ -262,6 +337,7 @@ class ExecutionStageService:
         stage_name: str,
     ) -> None:
         """Record that a stage was intentionally skipped."""
+        verify_owned_execution_for_write(self._session, self._ownership)
         stage = self._repository.get_active_stage(execution_id, stage_name)
         if stage is None:
             logger.warning(
@@ -285,6 +361,7 @@ class ExecutionStageService:
         error_message: str,
     ) -> None:
         """Record that a stage attempt failed."""
+        verify_owned_execution_for_write(self._session, self._ownership)
         stage = self._repository.get_active_stage(execution_id, stage_name)
         if stage is None:
             logger.warning(

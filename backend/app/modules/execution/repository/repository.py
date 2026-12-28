@@ -2,11 +2,18 @@
 
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.modules.execution.domain.models import Execution, ExecutionStage
+from app.modules.execution.domain.models import (
+    Execution,
+    ExecutionStage,
+    ExecutionStageStatus,
+    ExecutionStatus,
+)
+from app.modules.execution.ownership import ExecutionOwnershipContext
 
 
 class ExecutionRepository:
@@ -43,6 +50,165 @@ class ExecutionRepository:
         self._session.flush()
         self._session.refresh(execution)
         return execution
+
+    def claim_execution(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        owner_token: str,
+        lease_ttl_seconds: float,
+        now: datetime | None = None,
+    ) -> ExecutionOwnershipContext | None:
+        """Atomically claim a PENDING or reclaimable RUNNING execution.
+
+        Succeeds iff the row is ``PENDING``, or ``RUNNING`` with either no
+        owner token (staged for recovery) or an expired lease.  Increments
+        ``ownership_version`` and ``attempt_number`` monotonically in one SQL
+        statement and returns an ``ExecutionOwnershipContext``, or ``None``
+        when held by another active worker or already terminal.
+        """
+        current_time = now or datetime.now(UTC)
+        expires_at = current_time + timedelta(seconds=lease_ttl_seconds)
+
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == execution_id,
+                or_(
+                    Execution.status == ExecutionStatus.PENDING,
+                    (Execution.status == ExecutionStatus.RUNNING)
+                    & or_(
+                        Execution.owner_token.is_(None),
+                        Execution.lease_expires_at.is_(None),
+                        Execution.lease_expires_at < current_time,
+                    ),
+                ),
+            )
+            .values(
+                status=ExecutionStatus.RUNNING,
+                started_at=func.coalesce(Execution.started_at, current_time),
+                owner_token=owner_token,
+                lease_expires_at=expires_at,
+                heartbeat_at=current_time,
+                ownership_version=Execution.ownership_version + 1,
+                attempt_number=Execution.attempt_number + 1,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+            .returning(Execution.ownership_version, Execution.attempt_number)
+        )
+        row = self._session.execute(stmt).first()
+        if row is None:
+            return None
+
+        self._session.commit()
+        self._session.expire_all()
+        ownership_version, attempt_number = int(row[0]), int(row[1])
+        return ExecutionOwnershipContext(
+            execution_id=execution_id,
+            owner_token=owner_token,
+            ownership_version=ownership_version,
+            attempt_number=attempt_number,
+        )
+
+    def renew_lease(
+        self,
+        ownership: ExecutionOwnershipContext,
+        *,
+        lease_ttl_seconds: float,
+        now: datetime | None = None,
+    ) -> datetime | None:
+        """Renew ``heartbeat_at`` and ``lease_expires_at`` iff still owner.
+
+        Returns the new ``lease_expires_at`` timestamp, or ``None`` if the
+        execution was reclaimed, cancelled, or finalized.
+        """
+        current_time = now or datetime.now(UTC)
+        new_expiry = current_time + timedelta(seconds=lease_ttl_seconds)
+
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == ownership.execution_id,
+                Execution.status == ExecutionStatus.RUNNING,
+                Execution.owner_token == ownership.owner_token,
+                Execution.ownership_version == ownership.ownership_version,
+            )
+            .values(
+                heartbeat_at=current_time,
+                lease_expires_at=new_expiry,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+            .returning(Execution.lease_expires_at)
+        )
+        renewed_expiry = self._session.execute(stmt).scalar_one_or_none()
+        if renewed_expiry is None:
+            self._session.rollback()
+            return None
+
+        self._session.commit()
+        self._session.expire_all()
+        if renewed_expiry.tzinfo is None:
+            return renewed_expiry.replace(tzinfo=UTC)
+        return renewed_expiry
+
+    def list_stale_running(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 50,
+    ) -> Sequence[Execution]:
+        """Return RUNNING executions whose lease has expired."""
+        current_time = now or datetime.now(UTC)
+        stmt = (
+            select(Execution)
+            .where(
+                Execution.status == ExecutionStatus.RUNNING,
+                Execution.lease_expires_at.is_not(None),
+                Execution.lease_expires_at < current_time,
+            )
+            .order_by(Execution.lease_expires_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return self._session.scalars(stmt).all()
+
+    def stage_for_requeue(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        expected_version: int,
+        grace_seconds: float = 30.0,
+        now: datetime | None = None,
+    ) -> bool:
+        """Invalidate the stalled owner fence and mark execution reclaimable.
+
+        Clears ``owner_token`` (fencing out any stalled worker immediately),
+        increments ``ownership_version``, and pushes ``lease_expires_at`` out
+        by a short recovery grace window so concurrent cron sweeps do not
+        double-enqueue to Redis while the new worker picks up the job.
+        """
+        current_time = now or datetime.now(UTC)
+        grace_expiry = current_time + timedelta(seconds=grace_seconds)
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == execution_id,
+                Execution.status == ExecutionStatus.RUNNING,
+                Execution.ownership_version == expected_version,
+            )
+            .values(
+                owner_token=None,
+                ownership_version=Execution.ownership_version + 1,
+                lease_expires_at=grace_expiry,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+            .returning(Execution.id)
+        )
+        updated_id = self._session.execute(stmt).scalar_one_or_none()
+        return updated_id is not None
 
 
 class ExecutionStageRepository:
@@ -92,7 +258,9 @@ class ExecutionStageRepository:
             .where(
                 ExecutionStage.execution_id == execution_id,
                 ExecutionStage.stage_name == stage_name,
-                ExecutionStage.status.in_(["pending", "running"]),
+                ExecutionStage.status.in_(
+                    [ExecutionStageStatus.PENDING, ExecutionStageStatus.RUNNING]
+                ),
             )
             .order_by(ExecutionStage.created_at.desc())
             .limit(1)
