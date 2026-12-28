@@ -59,7 +59,7 @@ def _seed_investigation(db: Session) -> tuple[Investigation, Execution, Executio
     exec1 = Execution(
         id=uuid.uuid4(),
         investigation_id=inv.id,
-        status=ExecutionStatus.RUNNING,
+        status=ExecutionStatus.COMPLETED,
         trigger="manual",
     )
     exec2 = Execution(
@@ -350,7 +350,7 @@ class TestArtifactIdempotencyAndVersioning:
             exec_other = Execution(
                 id=uuid.uuid4(),
                 investigation_id=inv.id,
-                status=ExecutionStatus.RUNNING,
+                status=ExecutionStatus.COMPLETED,
                 trigger="manual",
             )
             setup_db.add(inv)
@@ -408,6 +408,10 @@ class TestArtifactIdempotencyAndVersioning:
         barrier2 = threading.Barrier(2)
         exec_third_id = uuid.uuid4()
         with factory() as setup_db:
+            setup_db.execute(
+                text("UPDATE executions SET status = 'COMPLETED' WHERE id = :id"),
+                {"id": exec_same_id},
+            )
             setup_db.add(
                 Execution(
                     id=exec_third_id,
