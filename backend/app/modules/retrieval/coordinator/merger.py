@@ -101,7 +101,7 @@ class MetadataMerger:
         provenance: dict[str, list[str]] = {}
         for paper in group:
             source = paper.source or "unknown"
-            for field in primary.model_fields:
+            for field in type(primary).model_fields:
                 val = getattr(paper, field, None)
                 if val is not None and field != "metadata":
                     provenance.setdefault(field, []).append(source)

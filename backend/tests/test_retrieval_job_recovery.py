@@ -50,7 +50,9 @@ class TestPipelineRegistryStageNames:
 class TestCrashReconciliation:
     def test_partial_stage_list_is_not_completed(self) -> None:
         stage_service = Mock()
-        stage_service.list_stages.return_value = [_stage("retrieve", ExecutionStageStatus.COMPLETED)]
+        stage_service.list_stages.return_value = [
+            _stage("retrieve", ExecutionStageStatus.COMPLETED)
+        ]
         with patch("app.workers.retrieval_job._finalize_execution") as finalize:
             outcome = _reconcile_completed_pipeline(
                 Mock(), stage_service, uuid.uuid4(), uuid.uuid4()
@@ -73,9 +75,7 @@ class TestCrashReconciliation:
     def test_all_terminal_completes_execution(self) -> None:
         stage_service = Mock()
         stage_service.list_stages.return_value = _all_stages()
-        with patch(
-            "app.workers.retrieval_job._finalize_execution", return_value=True
-        ) as finalize:
+        with patch("app.workers.retrieval_job._finalize_execution", return_value=True) as finalize:
             outcome = _reconcile_completed_pipeline(
                 Mock(), stage_service, uuid.uuid4(), uuid.uuid4()
             )
@@ -87,9 +87,7 @@ class TestCrashReconciliation:
         stages[3] = _stage("extract", ExecutionStageStatus.FAILED)
         stage_service = Mock()
         stage_service.list_stages.return_value = stages
-        with patch(
-            "app.workers.retrieval_job._finalize_execution", return_value=True
-        ) as finalize:
+        with patch("app.workers.retrieval_job._finalize_execution", return_value=True) as finalize:
             outcome = _reconcile_completed_pipeline(
                 Mock(), stage_service, uuid.uuid4(), uuid.uuid4()
             )
@@ -117,17 +115,23 @@ class TestFinalizeExecution:
         execution = SimpleNamespace(status=ExecutionStatus.COMPLETED)
         session = Mock()
         session.get.return_value = execution
-        assert _finalize_execution(
-            session, uuid.uuid4(), uuid.uuid4(), ExecutionStatus.FAILED, message="x"
-        ) is False
+        assert (
+            _finalize_execution(
+                session, uuid.uuid4(), uuid.uuid4(), ExecutionStatus.FAILED, message="x"
+            )
+            is False
+        )
         session.commit.assert_not_called()
 
     def test_missing_execution_is_noop(self) -> None:
         session = Mock()
         session.get.return_value = None
-        assert _finalize_execution(
-            session, uuid.uuid4(), uuid.uuid4(), ExecutionStatus.COMPLETED, message="x"
-        ) is False
+        assert (
+            _finalize_execution(
+                session, uuid.uuid4(), uuid.uuid4(), ExecutionStatus.COMPLETED, message="x"
+            )
+            is False
+        )
         session.commit.assert_not_called()
 
     def test_closes_running_stage_and_timeline_and_syncs_investigation(self) -> None:
@@ -154,13 +158,16 @@ class TestFinalizeExecution:
             investigation,
         )
 
-        assert _finalize_execution(
-            session,
-            uuid.uuid4(),
-            uuid.uuid4(),
-            ExecutionStatus.FAILED,
-            message="boom",
-        ) is True
+        assert (
+            _finalize_execution(
+                session,
+                uuid.uuid4(),
+                uuid.uuid4(),
+                ExecutionStatus.FAILED,
+                message="boom",
+            )
+            is True
+        )
 
         assert execution.status == ExecutionStatus.FAILED
         assert execution.completed_at is not None
@@ -189,14 +196,17 @@ class TestFinalizeExecution:
         investigation = SimpleNamespace(status=InvestigationStatus.RETRIEVING)
         session = self._session(execution, [finished], [running_event], investigation)
 
-        assert _finalize_execution(
-            session,
-            uuid.uuid4(),
-            uuid.uuid4(),
-            ExecutionStatus.COMPLETED,
-            message="done",
-            extra_metadata={"partial": True},
-        ) is True
+        assert (
+            _finalize_execution(
+                session,
+                uuid.uuid4(),
+                uuid.uuid4(),
+                ExecutionStatus.COMPLETED,
+                message="done",
+                extra_metadata={"partial": True},
+            )
+            is True
+        )
 
         assert execution.status == ExecutionStatus.COMPLETED
         assert running_event.status == TimelineStatus.SUCCESS

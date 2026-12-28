@@ -11,8 +11,8 @@ before leaving the provider.
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
 import random
+from collections.abc import AsyncIterator
 
 from groq import APIError, APITimeoutError, AsyncGroq, RateLimitError
 from pydantic import BaseModel, ValidationError

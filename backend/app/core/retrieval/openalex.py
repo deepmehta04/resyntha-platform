@@ -45,8 +45,14 @@ class OpenAlexProvider(BaseRetrievalProvider):
         client: httpx.AsyncClient | None = None,
         email: str | None = None,
     ) -> None:
+        self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=30.0)
         self._email = email
+
+    async def aclose(self) -> None:
+        """Close the owned HTTP client if created by this provider."""
+        if self._owns_client:
+            await self._client.aclose()
 
     @property
     def metadata(self) -> ProviderMetadata:

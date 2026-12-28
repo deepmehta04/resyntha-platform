@@ -111,6 +111,13 @@ class RetrievalCoordinator:
         self._redis = redis
         self._cache_ttl = cache_ttl
 
+    async def aclose(self) -> None:
+        """Close any providers that expose ``aclose``."""
+        for provider in self._providers:
+            close_fn = getattr(provider, "aclose", None)
+            if callable(close_fn):
+                await close_fn()
+
     async def retrieve(self, query: str, limit: int = 10) -> tuple[list[Paper], dict]:
         """Run all providers, collect metrics, and return ranked papers.
 
@@ -177,7 +184,11 @@ class RetrievalCoordinator:
             final_papers = []
 
         duplicates_removed = papers_fetched - len(ranked)
-        avg_score = round(sum(p.score for p in final_papers) / len(final_papers), 2) if final_papers else 0.0
+        avg_score = (
+            round(sum(p.score for p in final_papers) / len(final_papers), 2)
+            if final_papers
+            else 0.0
+        )
 
         metrics: dict = {
             "providers": provider_metrics,

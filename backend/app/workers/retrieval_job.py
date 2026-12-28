@@ -121,9 +121,7 @@ def _finalize_execution(
         execution._metadata = current
 
     stage_rows = list(
-        session.scalars(
-            select(ExecutionStage).where(ExecutionStage.execution_id == execution_id)
-        )
+        session.scalars(select(ExecutionStage).where(ExecutionStage.execution_id == execution_id))
     )
     stages_by_name = {s.stage_name: s for s in stage_rows}
     for stage in stage_rows:
@@ -317,6 +315,7 @@ async def retrieval_job(
     )
 
     session: Session = SessionLocal()
+    retrieval_service = RetrievalService()
     try:
         # ── Init services ────────────────────────────────────────
         execution_service = ExecutionService(session)
@@ -324,7 +323,6 @@ async def retrieval_job(
         timeline_service = TimelineService(session)
         artifact_service = ArtifactService(session)
         paper_service = PaperService(session)
-        retrieval_service = RetrievalService()
         validation_service = ValidationService()
         llm_provider = ProviderFactory.create(get_settings().LLM_PROVIDER)
         extraction_service = ExtractionService(
@@ -595,5 +593,6 @@ async def retrieval_job(
         raise Retry(defer=delay)
 
     finally:
+        await retrieval_service.aclose()
         clear_worker_context()
         session.close()

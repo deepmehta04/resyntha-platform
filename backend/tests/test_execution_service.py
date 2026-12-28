@@ -14,8 +14,6 @@ import uuid
 from datetime import UTC, datetime
 from unittest.mock import Mock, patch
 
-import pytest
-
 from app.modules.execution.domain.models import ExecutionStageStatus
 from app.modules.execution.service.service import ExecutionStageService
 

@@ -15,7 +15,6 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-
 from app.core.llm import (
     BaseLLMProvider,
     LLMAPIError,

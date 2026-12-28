@@ -43,7 +43,13 @@ class SemanticScholarProvider(BaseRetrievalProvider):
     )
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+        self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=30.0)
+
+    async def aclose(self) -> None:
+        """Close the owned HTTP client if created by this provider."""
+        if self._owns_client:
+            await self._client.aclose()
 
     @property
     def metadata(self) -> ProviderMetadata:
