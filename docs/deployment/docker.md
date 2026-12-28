@@ -52,17 +52,17 @@ Data volumes (`postgres_data`, `redis_data`) persist across restarts.
 | `builder`| `node:22-alpine`    | `npm ci` + `npm run build`       |
 | `runtime`| `nginx:alpine`      | Serves built assets via nginx    |
 
-- `VITE_API_URL` build arg: set to empty for same-origin (nginx proxy), or a full URL for direct backend access
+- `VITE_API_URL` build arg: baked into the bundle at build time. The Compose base build passes `/api/v1` for same-origin access through the nginx proxy. Do **not** leave it empty — axios would use `baseURL=""`, producing requests like `GET /investigations`, which nginx serves as SPA HTML instead of proxying to the backend. Use a full origin (e.g. `http://localhost:8000/api/v1`) only when bypassing the proxy.
 - Custom `nginx.conf` handles SPA routing and proxies `/api/` to the backend service
 
 ## Environment Files
 
 | File                           | Used By              | Purpose                           |
 |--------------------------------|----------------------|-----------------------------------|
-| `backend/.env.docker`          | docker-compose       | Default Docker environment        |
-| `backend/.env.development`     | Dev script (host)    | Local development                 |
+| `backend/.env.docker`          | docker-compose (base)  | Default Docker environment (backend + worker) |
+| `backend/.env.development`     | docker-compose.override.yml | Dev container environment |
 | `backend/.env.production.example` | Manual copy       | Production template               |
-| `backend/.env.testing`         | pytest               | Test environment (SQLite)         |
+| `backend/.env.testing`         | *(unused)*           | Not loaded by the app or tests    |
 
 Override any value by setting it in your shell or creating a `docker-compose.override.yml`.
 
@@ -81,7 +81,8 @@ docker compose logs -f
 # Run migrations
 docker compose exec backend alembic upgrade head
 
-# Run tests
+# Run tests (pytest is NOT installed in the image — run them on the host
+# with `cd backend && python -m pytest`, or rebuild with dev extras)
 docker compose exec backend python -m pytest
 
 # Run a shell in the backend container

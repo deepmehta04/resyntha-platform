@@ -20,9 +20,9 @@ import axios, {
 import { useAuthStore } from "@/stores/auth";
 import { AppError, extractMessage, kindFromStatus } from "./errors";
 
-const API_BASE_URL: string =
-  (import.meta.env.VITE_API_URL as string | undefined) ??
-  "http://localhost:8000/api/v1";
+import { env } from "@/lib/env";
+
+const API_BASE_URL: string = env.apiUrl;
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 

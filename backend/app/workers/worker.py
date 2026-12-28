@@ -32,7 +32,19 @@ class WorkerSettings:
     redis_settings = _redis_settings()
     keep_result: int = 300
     keep_result_failed: int = 300
-    max_retries: int = 0
+
+    # ARQ's retry parameter is ``max_tries`` (total attempts), not
+    # ``max_retries``.  The previous ``max_retries`` attribute was silently
+    # ignored and the default of 5 applied.  Keep this aligned with
+    # ``retrieval_job.MAX_RETRIES`` so the app-level backoff policy is the
+    # one that actually governs retries.
+    max_tries: int = 4
+
+    # A full run executes nine stages; the runner allows each stage up to
+    # 360s.  The ARQ default of 300s would kill the job mid-stage before the
+    # runner's own per-stage timeout could fire.  Allow the whole pipeline
+    # ample headroom; stalled work is still bounded by the stage timeout.
+    job_timeout: int = 1800
 
 
 async def enqueue_retrieval(

@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, Integer, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -48,6 +48,19 @@ class Artifact(Base):
 
     __tablename__ = "artifacts"
 
+    __table_args__ = (
+        Index(
+            "uq_artifacts_investigation_execution_type_subtype",
+            "investigation_id",
+            "execution_id",
+            "artifact_type",
+            "subtype",
+            unique=True,
+            postgresql_where=text("execution_id IS NOT NULL"),
+            sqlite_where=text("execution_id IS NOT NULL"),
+        ),
+    )
+
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -67,6 +80,12 @@ class Artifact(Base):
     )
     artifact_type: Mapped[ArtifactType] = mapped_column(
         SAEnum(ArtifactType, name="artifact_type"),
+        nullable=False,
+    )
+    subtype: Mapped[str] = mapped_column(
+        String(64),
+        default="default",
+        server_default="default",
         nullable=False,
     )
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)

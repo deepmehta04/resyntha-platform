@@ -246,6 +246,34 @@ class TestTimeoutMiddleware:
             assert mock_warn.called
             assert mock_warn.call_args[0][0] == "request_timeout"
 
+    def test_streaming_chat_endpoint_bypasses_request_timeout(self) -> None:
+        import asyncio
+
+        from fastapi.responses import StreamingResponse
+
+        from app.core.middleware import timeout as timeout_module
+
+        app = FastAPI()
+
+        @app.post("/api/v1/investigations/123/copilot/chat/stream")
+        async def slow_stream() -> StreamingResponse:
+            async def gen():
+                await asyncio.sleep(0.05)
+                yield 'data: {"type":"token","content":"hi"}\n\n'
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        app.add_middleware(TimeoutMiddleware)
+        client = TestClient(app, base_url="http://localhost")
+
+        with patch.object(timeout_module, "get_settings") as mock_gs:
+            mock_gs.return_value = get_settings().model_copy(
+                update={"REQUEST_TIMEOUT_SECONDS": 0.01},
+            )
+            resp = client.post("/api/v1/investigations/123/copilot/chat/stream")
+            assert resp.status_code == status.HTTP_200_OK
+            assert '"content":"hi"' in resp.text
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Safer Error Responses

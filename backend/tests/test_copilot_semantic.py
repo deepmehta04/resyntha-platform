@@ -691,7 +691,9 @@ class TestSentenceTransformerProvider:
         assert len(vecs) == 1
         assert vecs[0].shape == (384,)
 
+    @pytest.mark.slow
     def test_embed_query_returns_normalized_vector(self) -> None:
+        """Requires downloading all-MiniLM-L6-v2 (~80MB).  Marked slow."""
         provider = SentenceTransformerProvider()
         vec = provider.embed_query("test question")
         # Should be normalized (unit length)

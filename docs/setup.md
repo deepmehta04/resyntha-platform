@@ -124,7 +124,7 @@ cd backend
 uvicorn app.main:app --reload
 ```
 
-Open [http://localhost:8000/api/v1/health](http://localhost:8000/api/v1/health) — should return `{"status": "healthy"}`.
+Open [http://localhost:8000/api/v1/health](http://localhost:8000/api/v1/health) — returns `{"status": "healthy", ...}` (application, version, environment, uptime). For dependency readiness use [http://localhost:8000/api/v1/ready](http://localhost:8000/api/v1/ready).
 
 Start the frontend:
 

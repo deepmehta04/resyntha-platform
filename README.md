@@ -57,7 +57,7 @@
   <tr>
     <td width="50%">
       <h3> LLM Knowledge Extraction</h3>
-      <p>Extract 11 structured fields per paper — research questions, findings, methodology, limitations, contributions — via Groq or OpenAI. Configurable model and temperature.</p>
+      <p>Extract 18 structured fields per paper — research questions, findings, methodology, limitations, contributions — via Groq or OpenAI. Configurable model and temperature.</p>
     </td>
     <td width="50%">
       <h3> Cross-Paper Analysis</h3>
@@ -77,7 +77,7 @@
   <tr>
     <td width="50%">
       <h3> Stage-Based Pipeline Engine</h3>
-      <p>Eight pipeline stages with retry, partial success, and full observability. Every stage attempt is recorded with timestamps, duration, and error details.</p>
+      <p>Nine pipeline stages with retry, partial success, and full observability. Every stage attempt is recorded with timestamps, duration, and error details.</p>
     </td>
     <td width="50%">
       <h3> Background Workers</h3>
@@ -115,12 +115,12 @@
 │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌────────────────────┐  │
 │  │ Health   │ │ Domain   │ │ Cache    │ │ Middleware Stack    │  │
 │  │ /live    │ │ Modules  │ │ Service  │ │ 9 layers (outer→   │  │
-│  │ /ready   │ │ 15 mods  │ │ Redis    │ │ innermost)         │  │
+│  │ /ready   │ │ 16 mods  │ │ Redis    │ │ innermost)         │  │
 │  └──────────┘ └──────────┘ └──────────┘ └────────────────────┘  │
 │  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌────────────────────┐  │
 │  │ Metrics  │ │ Security │ │ Pipeline │ │ Exception Handlers │  │
 │  │ Prometh. │ │ Headers  │ │ Engine   │ │ 422/HTTPExc/500    │  │
-│  │ format   │ │ CSP      │ │ 8 stages │ │                    │  │
+│  │ format   │ │ CSP      │ │ 9 stages │ │                    │  │
 │  └──────────┘ └──────────┘ └──────────┘ └────────────────────┘  │
 └──────────────────────┬────────────────────────────┬──────────────┘
                        │                            │
@@ -156,7 +156,7 @@ Research Topic
 │  Extract     │◀───│   Analyze   │◀───│ Gap Detection│
 │  LLM per    │    │  clustering │    │  6 rules     │
 │  paper      │    │  keywords   │    │  severity    │
-│  11 fields  │    │  distros    │    │  confidence  │
+│  18 fields  │    │  distros    │    │  confidence  │
 └─────────────┘    └─────────────┘    └─────────────┘
       │                                        │
       ▼                                        ▼
@@ -170,7 +170,7 @@ Research Topic
 ### Intelligence Engine
 
 ```
-Extracted Knowledge (per paper, 11 fields)
+Extracted Knowledge (per paper, 18 fields)
       │
       ▼
 ┌──────────────────────────────────────────────────┐
@@ -314,11 +314,15 @@ Trigger Pipeline (async)
 
 ### Docker (Recommended — Everything in One Command)
 
+The Compose stack reads container configuration from `backend/.env.docker`.
+Add your Groq key there (or export it in your shell — `docker-compose.yml`
+forwards `GROQ_API_KEY`/`OPENAI_API_KEY` from the host).
+
 ```bash
 git clone https://github.com/anomalyco/resyntha.git
 cd resyntha
 
-# Set required environment variables
+# Provide the LLM key (either edit backend/.env.docker, or export it):
 export GROQ_API_KEY="gsk_your_key_here"
 
 # Start all services
@@ -326,6 +330,10 @@ docker compose up --build
 
 # Open http://localhost
 ```
+
+The `backend` and `worker` services inject their environment from
+`backend/.env.docker`, not from `backend/.env`, so a local `.env` is not read
+inside containers.
 
 ### Local Setup
 
@@ -391,7 +399,7 @@ See [docs/environment.md](docs/environment.md) for the complete reference (60+ v
 |----------|----------|
 | [Setup Guide](docs/setup.md) | Local and Docker environment setup |
 | [Architecture](docs/architecture.md) | Pipeline engine, copilot, intelligence, modules |
-| [API Reference](docs/api.md) | Full endpoint documentation (47 endpoints) |
+| [API Reference](docs/api.md) | `/api/v1` endpoint documentation |
 | [Development Guide](docs/development.md) | Commit conventions, adding modules, testing |
 | [Environment Reference](docs/environment.md) | All 60+ configuration variables |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues and solutions |
@@ -404,8 +412,9 @@ See [docs/environment.md](docs/environment.md) for the complete reference (60+ v
 ## Example Investigation
 
 ```bash
-# Create an investigation
-curl -X POST http://localhost:8000/api/v1/investigations \
+# Create an investigation (note the trailing slash — the collection route is
+# registered at "/", so a POST without it returns a 307 redirect)
+curl -X POST http://localhost:8000/api/v1/investigations/ \
   -H "Content-Type: application/json" \
   -d '{"title": "LLM Agents for Code Generation", "topic": "Large language model agents for automated code generation", "paper_limit": 15}'
 

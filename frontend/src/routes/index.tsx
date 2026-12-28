@@ -42,6 +42,9 @@ const routes: RouteObject[] = [
       { path: "investigations", element: <Navigate to="/" replace /> },
       { path: "research", element: <Navigate to="/pipeline" replace /> },
       { path: "artifacts", element: <Navigate to="/" replace /> },
+      // API URLs pasted into the browser (e.g. /api/v1/executions/{id}) must
+      // not fall through to the 404 page — send them back to the dashboard.
+      { path: "api/*", element: <Navigate to="/" replace /> },
       { path: "pipeline", element: <PipelinePage /> },
       { path: "settings", element: <SettingsPage /> },
       { path: "*", element: <NotFoundPage /> },
@@ -56,4 +59,5 @@ const routes: RouteObject[] = [
   },
 ];
 
+export const appRoutes = routes;
 export const router = createBrowserRouter(routes);

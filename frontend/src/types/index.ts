@@ -62,6 +62,7 @@ export type ExecutionStageStatus =
   | "pending"
   | "running"
   | "completed"
+  | "partial_success"
   | "failed"
   | "skipped";
 
@@ -213,6 +214,7 @@ const STAGE_MAP: Record<ExecutionStageStatus, StatusVariant> = {
   pending: "pending",
   running: "running",
   completed: "success",
+  partial_success: "warning",
   failed: "failure",
   skipped: "skipped",
 };

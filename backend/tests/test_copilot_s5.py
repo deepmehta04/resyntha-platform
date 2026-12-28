@@ -210,7 +210,9 @@ class TestQuestionClassifier:
 class TestIntentAwareRetrieval:
     def test_paper_summary_increases_top_k(self) -> None:
         session = MagicMock()
-        retriever = SemanticRetriever(session)
+        mock_embedder = MagicMock()
+        mock_embedder.embed_query.return_value = [0.1, 0.2, 0.3, 0.4]
+        retriever = SemanticRetriever(session, embedder=mock_embedder)
 
         mock_vector_repo = MagicMock()
         mock_vector_repo.has_embeddings.return_value = True

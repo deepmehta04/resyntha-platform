@@ -19,7 +19,7 @@ export function ExecutionMetrics({
       : null;
 
   const succeededStages = stages.filter(
-    (s) => s.status === "completed",
+    (s) => s.status === "completed" || s.status === "partial_success",
   ).length;
   const failedStages = stages.filter((s) => s.status === "failed").length;
   const totalStages = stages.length;

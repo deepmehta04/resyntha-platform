@@ -52,6 +52,11 @@ class SentenceTransformerProvider(EmbeddingProvider):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self.embed, texts)
 
+    async def embed_query_async(self, query: str) -> np.ndarray:
+        """Non-blocking async query embedding."""
+        vectors = await self.embed_async([query])
+        return vectors[0]
+
     def _get_model(self) -> SentenceTransformer:
         if self._model is None:
             logger.info("loading_embedding_model", model=self._model_name)

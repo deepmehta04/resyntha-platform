@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -95,12 +95,23 @@ class Execution(Base):
 class ExecutionStage(Base):
     """A single stage within an execution run.
 
-    Rows are inserted by the pipeline runner as it progresses through
-    stages.  Each retry attempt creates a new row so that the full
-    execution history is preserved.
+    Each stage keeps exactly one row per execution; the pipeline runner
+    records its lifecycle by resetting that row to ``RUNNING`` when a
+    new attempt begins and updating its terminal state on completion or
+    failure.  Keeping a single row per stage keeps the recorded stage
+    state consistent with the execution's terminal state, even across
+    retries and worker-crash requeues.
     """
 
     __tablename__ = "execution_stages"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_id",
+            "stage_name",
+            name="uq_execution_stages_execution_stage",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

@@ -15,9 +15,16 @@ export function ExecutionProgress({
 }: ExecutionProgressProps) {
   const totalStages = stages.length;
   const completedStages = stages.filter(
-    (s) => s.status === "completed" || s.status === "failed" || s.status === "skipped",
+    (s) =>
+      s.status === "completed" ||
+      s.status === "partial_success" ||
+      s.status === "failed" ||
+      s.status === "skipped",
   ).length;
   const failedStages = stages.filter((s) => s.status === "failed").length;
+  const partialStages = stages.filter(
+    (s) => s.status === "partial_success",
+  ).length;
   const isTerminal = isExecutionTerminal(execution.status);
 
   const percentage =
@@ -37,6 +44,11 @@ export function ExecutionProgress({
               ({failedStages} failed)
             </span>
           )}
+          {partialStages > 0 && (
+            <span className="ml-1 text-warning">
+              ({partialStages} partial)
+            </span>
+          )}
         </span>
       </div>
 
@@ -52,7 +64,11 @@ export function ExecutionProgress({
         <div
           className={cn(
             "h-2 rounded-full transition-all duration-500",
-            failedStages > 0 ? "bg-destructive" : "bg-accent-default",
+            failedStages > 0
+              ? "bg-destructive"
+              : partialStages > 0
+                ? "bg-warning"
+                : "bg-accent-default",
           )}
           style={{ width: `${Math.max(percentage, 4)}%` }}
         />

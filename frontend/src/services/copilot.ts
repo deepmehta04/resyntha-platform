@@ -1,4 +1,6 @@
 import api from "@/lib/api";
+import { env } from "@/lib/env";
+import { useAuthStore } from "@/stores/auth";
 import type {
   ChatRequest,
   ChatResponse,
@@ -58,22 +60,41 @@ export async function streamChatMessage(
   onDone: (chunk: StreamChunk) => void,
   onError: (message: string) => void,
 ): Promise<void> {
-  const baseUrl =
-    import.meta.env.VITE_API_URL ?? "http://localhost:8000/api/v1";
+  const baseUrl = env.apiUrl;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  };
+  const token = useAuthStore.getState().token;
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
 
   const response = await fetch(
     `${baseUrl}/investigations/${investigationId}/copilot/chat/stream`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ question }),
       signal,
     },
   );
 
   if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`Stream request failed (${response.status})`);
+    let detail = `Stream request failed (${response.status})`;
+    try {
+      const errBody = await response.json();
+      if (errBody && typeof errBody.detail === "string") {
+        detail = errBody.detail;
+      } else if (errBody && typeof errBody.message === "string") {
+        detail = errBody.message;
+      }
+    } catch {
+      // Fallback to status message if body is not JSON
+    } finally {
+      await response.body?.cancel();
+    }
+    throw new Error(detail);
   }
 
   const reader = response.body?.getReader();
@@ -84,31 +105,35 @@ export async function streamChatMessage(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
 
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data: ")) continue;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data: ")) continue;
 
-      try {
-        const data: StreamChunk = JSON.parse(trimmed.slice(6));
-        if (data.type === "token") {
-          onToken(data.content);
-        } else if (data.type === "done") {
-          onDone(data);
-        } else if (data.type === "error") {
-          onError(data.message);
+        try {
+          const data: StreamChunk = JSON.parse(trimmed.slice(6));
+          if (data.type === "token") {
+            onToken(data.content);
+          } else if (data.type === "done") {
+            onDone(data);
+          } else if (data.type === "error") {
+            onError(data.message);
+          }
+        } catch {
+          // skip malformed SSE lines
         }
-      } catch {
-        // skip malformed SSE lines
       }
     }
+  } finally {
+    await reader.cancel().catch(() => {});
   }
 }
 

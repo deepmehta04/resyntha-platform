@@ -65,6 +65,10 @@ class RetrievalService:
         logger.info("retrieval_completed", total=len(papers), metrics=metrics)
         return papers
 
+    async def aclose(self) -> None:
+        """Release underlying HTTP clients owned by retrieval providers."""
+        await self._coordinator.aclose()
+
     async def retrieve_with_metrics(
         self,
         query: str,

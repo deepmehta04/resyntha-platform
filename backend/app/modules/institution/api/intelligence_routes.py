@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.cache import cached
+from app.database.dependencies import run_with_scoped_service
 from app.modules.institution.api.dependencies import (
     get_institution_analytics_service,
     get_institution_comparison_service,
@@ -47,6 +48,7 @@ from app.modules.institution.service.ranking import (
 from app.modules.institution.service.search import (
     InstitutionSearchService,
 )
+from app.modules.intelligence.graph.api.service import GraphApiService
 from app.observability.logger import get_logger
 
 router = APIRouter(
@@ -63,12 +65,17 @@ logger = get_logger(__name__)
 @cached("institution_search:{investigation_id}:{q}:{limit}", ttl=1800)
 async def search_institutions(
     investigation_id: uuid.UUID,
+    request: Request,
     q: str = Query(..., description="Search query"),
     limit: int = Query(10, ge=1, le=100),
-    svc: InstitutionSearchService = Depends(get_institution_search_service),
 ) -> list[InstitutionSearchResultResponse]:
     """Search institutions by name (partial, fuzzy, ranked)."""
-    results = svc.search(investigation_id, q, limit=limit)
+    results = await run_with_scoped_service(
+        request,
+        get_institution_search_service,
+        lambda db: InstitutionSearchService(GraphApiService(db)),
+        lambda svc: svc.search(investigation_id, q, limit=limit),
+    )
     return [
         InstitutionSearchResultResponse(
             name=r.name,
@@ -86,12 +93,17 @@ async def search_institutions(
 @cached("institution_topic:{investigation_id}:{q}:{limit}", ttl=1800)
 async def topic_search(
     investigation_id: uuid.UUID,
+    request: Request,
     q: str = Query(..., description="Research topic query"),
     limit: int = Query(10, ge=1, le=100),
-    svc: InstitutionSearchService = Depends(get_institution_search_service),
 ) -> list[TopicSearchResultResponse]:
     """Search institutions by research topic (domain, technology, dataset, methodology)."""
-    results = svc.topic_search(investigation_id, q, limit=limit)
+    results = await run_with_scoped_service(
+        request,
+        get_institution_search_service,
+        lambda db: InstitutionSearchService(GraphApiService(db)),
+        lambda svc: svc.topic_search(investigation_id, q, limit=limit),
+    )
     return [_topic_to_response(r) for r in results]
 
 
@@ -100,20 +112,25 @@ async def topic_search(
 async def filter_institutions(
     investigation_id: uuid.UUID,
     body: FilterRequest,
-    svc: InstitutionSearchService = Depends(get_institution_search_service),
+    request: Request,
 ) -> list[InstitutionSearchResultResponse]:
     """Filter institutions by research criteria."""
-    results = svc.filter_institutions(
-        investigation_id,
-        research_domains=body.research_domains or None,
-        technologies=body.technologies or None,
-        datasets=body.datasets or None,
-        methodologies=body.methodologies or None,
-        min_year=body.min_year,
-        max_year=body.max_year,
-        min_citations=body.min_citations,
-        min_papers=body.min_papers,
-        limit=body.limit,
+    results = await run_with_scoped_service(
+        request,
+        get_institution_search_service,
+        lambda db: InstitutionSearchService(GraphApiService(db)),
+        lambda svc: svc.filter_institutions(
+            investigation_id,
+            research_domains=body.research_domains or None,
+            technologies=body.technologies or None,
+            datasets=body.datasets or None,
+            methodologies=body.methodologies or None,
+            min_year=body.min_year,
+            max_year=body.max_year,
+            min_citations=body.min_citations,
+            min_papers=body.min_papers,
+            limit=body.limit,
+        ),
     )
     return [
         InstitutionSearchResultResponse(
@@ -135,12 +152,17 @@ async def filter_institutions(
 @cached("institution_ranking:{investigation_id}:{by}:{limit}", ttl=1800)
 async def rank_institutions(
     investigation_id: uuid.UUID,
+    request: Request,
     by: str = Query("publication_count", description="Ranking criterion"),
     limit: int = Query(10, ge=1, le=100),
-    svc: InstitutionAnalyticsService = Depends(get_institution_analytics_service),
 ) -> list[InstitutionRankingEntryResponse]:
     """Rank institutions by a given metric."""
-    results = svc.rank(investigation_id, criterion=by, limit=limit)
+    results = await run_with_scoped_service(
+        request,
+        get_institution_analytics_service,
+        lambda db: InstitutionAnalyticsService(GraphApiService(db)),
+        lambda svc: svc.rank(investigation_id, criterion=by, limit=limit),
+    )
     return [_ranking_to_response(r) for r in results]
 
 
@@ -151,10 +173,15 @@ async def rank_institutions(
 @cached("institution_intelligence:{investigation_id}", ttl=1800)
 async def institution_intelligence(
     investigation_id: uuid.UUID,
-    svc: InstitutionAnalyticsService = Depends(get_institution_analytics_service),
+    request: Request,
 ) -> InstitutionIntelligenceResponse:
     """Generate intelligence report: top, emerging, collaborative, fastest-growing, leaders."""
-    result = svc.get_intelligence(investigation_id)
+    result = await run_with_scoped_service(
+        request,
+        get_institution_analytics_service,
+        lambda db: InstitutionAnalyticsService(GraphApiService(db)),
+        lambda svc: svc.get_intelligence(investigation_id),
+    )
     return _intelligence_to_response(result)
 
 
@@ -165,15 +192,20 @@ async def institution_intelligence(
 @cached("institution_trends:{investigation_id}:{names}", ttl=1800)
 async def institution_trends(
     investigation_id: uuid.UUID,
+    request: Request,
     names: str = Query("", description="Comma-separated institution names"),
-    svc: InstitutionAnalyticsService = Depends(get_institution_analytics_service),
 ) -> list[InstitutionTrendResponse]:
     """Get publication growth, technology adoption, and research evolution trends."""
     name_list = [n.strip() for n in names.split(",") if n.strip()]
-    results = (
-        svc.get_trends(investigation_id, name_list)
-        if name_list
-        else svc.get_all_trends(investigation_id)
+    results = await run_with_scoped_service(
+        request,
+        get_institution_analytics_service,
+        lambda db: InstitutionAnalyticsService(GraphApiService(db)),
+        lambda svc: (
+            svc.get_trends(investigation_id, name_list)
+            if name_list
+            else svc.get_all_trends(investigation_id)
+        ),
     )
     return [_trend_to_response(r) for r in results]
 
@@ -182,7 +214,7 @@ async def institution_trends(
 
 
 @router.post("/compare-v2")
-async def compare_institutions_v2(
+def compare_institutions_v2(
     investigation_id: uuid.UUID,
     body: CompareV2Request,
     svc: InstitutionComparisonService = Depends(get_institution_comparison_service),

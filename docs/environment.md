@@ -1,6 +1,12 @@
 # Environment Variables Reference
 
-All configuration flows through a single pydantic-settings `Settings` singleton (`backend/app/config/settings.py`). Variables are loaded from `.env` files (`.env.development`, `.env.testing`, `.env.production`).
+All configuration flows through a single pydantic-settings `Settings` singleton (`backend/app/config/settings.py`). The app loads exactly one dotenv file: `backend/.env` (resolved relative to the backend package root, so the working directory does not matter).
+
+Important distinctions:
+
+- The tracked templates (`backend/.env.example`, `backend/.env.docker`, `backend/.env.development`, `backend/.env.testing`, `backend/.env.production.example`) are **not** auto-loaded by the app. `cp .env.example .env` for a local run.
+- Docker Compose injects variables via `env_file`: `backend/.env.docker` for the base services and `backend/.env.development` for the `docker-compose.override.yml` development services. Those are real process environment variables, which pydantic-settings gives higher priority than any `.env` file.
+- `.env.testing` is currently unused by the app or tests.
 
 ---
 
@@ -13,11 +19,14 @@ All configuration flows through a single pydantic-settings `Settings` singleton 
 | `ENVIRONMENT` | `enum` | `development` | No | Set to `production` |
 | `DEBUG` | `bool` | `false` | No | `false` |
 
-`ENVIRONMENT` values: `development`, `testing`, `production`. In production:
-- `DATABASE_URL` must use PostgreSQL (not SQLite)
-- `SECRET_KEY` min 32 characters enforced
-- Wildcard CORS origins (`*`) rejected
-- Maximum body/timeout size > 0 enforced
+`ENVIRONMENT` values: `development`, `testing`, `production`. In production, `validate_settings` enforces:
+- `SECRET_KEY` must be non-empty and at least 32 characters
+- `REDIS_URL` must not be empty
+- `GROQ_API_KEY` (or `OPENAI_API_KEY`, matching `LLM_PROVIDER`) must be set
+- `TRUSTED_HOSTS` must be non-empty and not `*`
+- Wildcard CORS origins (`*`) are rejected
+
+The request size/timeout checks (`REQUEST_TIMEOUT_SECONDS`, `MAX_REQUEST_SIZE`, `MAX_JSON_SIZE`, `MAX_UPLOAD_SIZE` > 0) are enforced in **every** environment, not only production.
 
 ---
 
@@ -31,7 +40,7 @@ All configuration flows through a single pydantic-settings `Settings` singleton 
 | `DB_POOL_TIMEOUT` | `float` | `30.0` | No | 30 |
 | `DB_POOL_RECYCLE` | `int` | `1800` | No | 1800 |
 
-SQLite (`sqlite:///...`) is only allowed in `development` and `testing` environments.
+The config validator accepts `postgresql`, `postgresql+psycopg`, `postgresql+asyncpg`, `sqlite`, and `sqlite+aiosqlite` schemes in **any** environment — there is no environment gate that rejects SQLite in production. PostgreSQL is nevertheless required for the JSONB/pgvector features used by the intelligence and copilot modules.
 
 ---
 
@@ -51,7 +60,7 @@ Without Redis: cache returns `None`, rate limiting falls back to in-memory, work
 |----------|------|---------|----------|--------------------------|
 | `LLM_PROVIDER` | `str` | `groq` | No | `groq` or `openai` |
 | `GROQ_API_KEY` | `str` | (empty) | **Yes** | Production API key from Groq console |
-| `LLM_MODEL` | `str` | `llama-3.3-70b-versatile` | No | Production-optimized model |
+| `LLM_MODEL` | `str` | `openai/gpt-oss-120b` | No | Production-optimized model |
 | `LLM_MAX_TOKENS` | `int` | `4096` | No | 4096 |
 | `LLM_TEMPERATURE` | `float` | `0.3` | No | 0.3 (lower = more deterministic) |
 | `OPENAI_API_KEY` | `str` | (empty) | If `LLM_PROVIDER=openai` | OpenAI API key |

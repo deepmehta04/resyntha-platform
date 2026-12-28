@@ -5,7 +5,7 @@
 ```bash
 cd backend
 
-python3 -m venv ../.venv
+python3 -m venv .venv
 ```
 
 ---
@@ -15,13 +15,13 @@ python3 -m venv ../.venv
 ### macOS / Linux
 
 ```bash
-source ../.venv/bin/activate
+source .venv/bin/activate
 ```
 
 ### Windows
 
 ```powershell
-..\venv\Scripts\activate
+.venv\Scripts\activate
 ```
 
 ---
@@ -36,22 +36,10 @@ python -m pip install --upgrade pip
 
 ## 4. Install Project Dependencies
 
-If using requirements:
+Dependencies are declared in `pyproject.toml` (there are no `requirements*.txt` files). Install editable with the dev extras:
 
 ```bash
-pip install -r requirements.txt
-```
-
-If using development requirements:
-
-```bash
-pip install -r requirements-dev.txt
-```
-
-If using pyproject.toml:
-
-```bash
-pip install -e .
+pip install -e ".[dev]"
 ```
 
 ---
@@ -135,24 +123,19 @@ mypy app
 
 ## 12. Redis
 
-Start Redis before running the worker.
+Start Redis before running the worker. Compose commands run from the
+**repository root** (where `docker-compose.yml` lives), not from `backend/`.
 
 ### Docker
-
-```bash
-docker compose up redis
-```
-
-or
 
 ```bash
 docker compose up -d redis
 ```
 
-Verify:
+Verify (via the container — a host `redis-cli` is not required):
 
 ```bash
-redis-cli ping
+docker exec resyntha-redis redis-cli ping
 ```
 
 Expected:
@@ -164,6 +147,8 @@ PONG
 ---
 
 ## 13. Start Complete Development Stack
+
+From the repository root:
 
 ```bash
 docker compose up

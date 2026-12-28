@@ -37,11 +37,12 @@ class GapArtifactBuilder:
             investigation_id=investigation_id,
             execution_id=execution_id,
             artifact_type=ArtifactType.RESEARCH_GAP_REPORT,
+            subtype="default",
             payload=payload,
             status=ArtifactStatus.READY,
         )
 
-        created = self._artifact_repo.create(artifact)
+        created = self._artifact_repo.upsert_for_execution(artifact)
         logger.info(
             "gap_report_artifact_created",
             artifact_id=str(created.id),

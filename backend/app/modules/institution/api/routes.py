@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from app.cache import cached
+from app.database.dependencies import run_with_scoped_service
 from app.modules.institution.api.dependencies import (
     get_institution_profile_service,
 )
@@ -24,6 +25,7 @@ from app.modules.institution.api.schemas import (
 )
 from app.modules.institution.domain.models import InstitutionProfile
 from app.modules.institution.service.service import InstitutionProfileService
+from app.modules.intelligence.graph.api.service import GraphApiService
 from app.observability.logger import get_logger
 
 router = APIRouter(
@@ -37,10 +39,15 @@ logger = get_logger(__name__)
 @cached("institution_profiles:{investigation_id}", ttl=1800)
 async def list_institution_profiles(
     investigation_id: uuid.UUID,
-    svc: InstitutionProfileService = Depends(get_institution_profile_service),
+    request: Request,
 ) -> list[InstitutionProfileResponse]:
     """List all institution profiles for this investigation, sorted by paper count."""
-    profiles = svc.list_profiles(investigation_id)
+    profiles = await run_with_scoped_service(
+        request,
+        get_institution_profile_service,
+        lambda db: InstitutionProfileService(GraphApiService(db)),
+        lambda svc: svc.list_profiles(investigation_id),
+    )
     return [_to_response(p) for p in profiles]
 
 
@@ -49,15 +56,20 @@ async def list_institution_profiles(
 async def get_institution_profile(
     investigation_id: uuid.UUID,
     name: str,
-    svc: InstitutionProfileService = Depends(get_institution_profile_service),
+    request: Request,
 ) -> InstitutionProfileResponse:
     """Get a detailed profile for a single institution."""
-    profile = svc.get_profile(investigation_id, name)
+    profile = await run_with_scoped_service(
+        request,
+        get_institution_profile_service,
+        lambda db: InstitutionProfileService(GraphApiService(db)),
+        lambda svc: svc.get_profile(investigation_id, name),
+    )
     return _to_response(profile)
 
 
 @router.post("/compare")
-async def compare_institutions(
+def compare_institutions(
     investigation_id: uuid.UUID,
     body: CompareRequest,
     svc: InstitutionProfileService = Depends(get_institution_profile_service),

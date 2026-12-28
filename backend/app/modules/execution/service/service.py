@@ -4,6 +4,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,34 @@ from app.modules.execution.schemas.response import (
 from app.observability.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Valid execution status transitions.  A terminal status can never move
+# back to a non-terminal one, which prevents a finished (or failed)
+# execution from being "resurrected" into a running state.
+_ALLOWED_TRANSITIONS: dict[ExecutionStatus, set[ExecutionStatus]] = {
+    ExecutionStatus.PENDING: {
+        ExecutionStatus.PENDING,
+        ExecutionStatus.RUNNING,
+        ExecutionStatus.COMPLETED,
+        ExecutionStatus.FAILED,
+        ExecutionStatus.CANCELLED,
+    },
+    ExecutionStatus.RUNNING: {
+        ExecutionStatus.RUNNING,
+        ExecutionStatus.COMPLETED,
+        ExecutionStatus.FAILED,
+        ExecutionStatus.CANCELLED,
+    },
+    ExecutionStatus.COMPLETED: {ExecutionStatus.COMPLETED},
+    ExecutionStatus.FAILED: {ExecutionStatus.FAILED},
+    ExecutionStatus.CANCELLED: {ExecutionStatus.CANCELLED},
+}
+
+_TERMINAL_STATUSES = (
+    ExecutionStatus.COMPLETED,
+    ExecutionStatus.FAILED,
+    ExecutionStatus.CANCELLED,
+)
 
 
 class ExecutionService:
@@ -101,15 +130,20 @@ class ExecutionService:
         if execution is None:
             return None
 
-        if request.status is not None:
+        if request.status is not None and request.status != execution.status:
+            allowed = _ALLOWED_TRANSITIONS.get(execution.status, set())
+            if request.status not in allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Invalid execution status transition: "
+                        f"{execution.status.value} -> {request.status.value}"
+                    ),
+                )
             execution.status = request.status
-            if request.status == ExecutionStatus.RUNNING:
+            if request.status == ExecutionStatus.RUNNING and execution.started_at is None:
                 execution.started_at = datetime.now(UTC)
-            if request.status in (
-                ExecutionStatus.COMPLETED,
-                ExecutionStatus.FAILED,
-                ExecutionStatus.CANCELLED,
-            ):
+            if request.status in _TERMINAL_STATUSES:
                 execution.completed_at = datetime.now(UTC)
 
         updated = self._repository.update(execution)
@@ -153,15 +187,35 @@ class ExecutionStageService:
         stage_name: str,
         attempt: int,
     ) -> None:
-        """Record that a stage attempt has begun."""
-        stage = ExecutionStage(
-            execution_id=execution_id,
-            stage_name=stage_name,
-            status=ExecutionStageStatus.RUNNING,
-            attempt=attempt,
-            started_at=datetime.now(UTC),
-        )
-        self._repository.create(stage)
+        """Record that a stage attempt has begun.
+
+        Each stage keeps exactly one row per execution: when a retry
+        begins (within a pipeline run or across a worker crash +
+        requeue) the existing row is reset to ``RUNNING`` for the new
+        attempt instead of inserting a duplicate.  This guarantees the
+        recorded stage state always stays consistent with the
+        execution's terminal state.
+        """
+        now = datetime.now(UTC)
+        stage = self._repository.get_latest_stage(execution_id, stage_name)
+        if stage is None:
+            stage = ExecutionStage(
+                execution_id=execution_id,
+                stage_name=stage_name,
+                status=ExecutionStageStatus.RUNNING,
+                attempt=attempt,
+                started_at=now,
+            )
+            self._repository.create(stage)
+        else:
+            stage.status = ExecutionStageStatus.RUNNING
+            stage.attempt = attempt
+            stage.started_at = now
+            stage.completed_at = None
+            stage.duration_ms = None
+            stage.error_message = None
+            stage._metadata = None
+            self._repository.update(stage)
         self._session.commit()
         logger.info(
             "stage_started",
@@ -202,6 +256,28 @@ class ExecutionStageService:
         self._repository.update(stage)
         self._session.commit()
 
+    async def record_skipped(
+        self,
+        execution_id: uuid.UUID,
+        stage_name: str,
+    ) -> None:
+        """Record that a stage was intentionally skipped."""
+        stage = self._repository.get_active_stage(execution_id, stage_name)
+        if stage is None:
+            logger.warning(
+                "stage_not_found_for_skip",
+                execution_id=str(execution_id),
+                stage=stage_name,
+            )
+            return
+        now = datetime.now(UTC)
+        stage.status = ExecutionStageStatus.SKIPPED
+        stage.completed_at = now
+        if stage.started_at:
+            stage.duration_ms = int((now - stage.started_at).total_seconds() * 1000)
+        self._repository.update(stage)
+        self._session.commit()
+
     async def record_failed(
         self,
         execution_id: uuid.UUID,
@@ -225,6 +301,15 @@ class ExecutionStageService:
         stage.error_message = error_message
         self._repository.update(stage)
         self._session.commit()
+
+    async def rollback(self) -> None:
+        """Roll back the session, discarding a failed transaction.
+
+        The pipeline runner invokes this after a stage raises so the next
+        attempt starts from a clean transaction instead of inheriting a
+        ``PendingRollbackError``.
+        """
+        self._session.rollback()
 
     def list_stages(
         self,

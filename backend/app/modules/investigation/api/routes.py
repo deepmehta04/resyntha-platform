@@ -2,11 +2,11 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.cache import cached, invalidate_investigation
-from app.database.dependencies import get_db
+from app.database.dependencies import get_db, run_with_scoped_service
 from app.modules.investigation.schemas.request import (
     CreateInvestigationRequest,
 )
@@ -34,7 +34,7 @@ def _get_service(db: Session = Depends(get_db)) -> InvestigationService:
     response_model=InvestigationResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_investigation(
+def create_investigation(
     body: CreateInvestigationRequest,
     service: InvestigationService = Depends(_get_service),
 ) -> InvestigationResponse:
@@ -44,7 +44,7 @@ async def create_investigation(
 
 
 @router.get("/", response_model=list[InvestigationResponse])
-async def list_investigations(
+def list_investigations(
     skip: int = 0,
     limit: int = 100,
     service: InvestigationService = Depends(_get_service),
@@ -61,10 +61,15 @@ async def list_investigations(
 @cached("investigation:{investigation_id}", ttl=300)
 async def get_investigation(
     investigation_id: uuid.UUID,
-    service: InvestigationService = Depends(_get_service),
+    request: Request,
 ) -> InvestigationResponse:
     """Return a single investigation by id."""
-    investigation = service.get_investigation(investigation_id)
+    investigation = await run_with_scoped_service(
+        request,
+        _get_service,
+        InvestigationService,
+        lambda svc: svc.get_investigation(investigation_id),
+    )
     if investigation is None:
         logger.warning("investigation_not_found", id=str(investigation_id))
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
@@ -79,10 +84,15 @@ async def get_investigation(
 @invalidate_investigation()
 async def delete_investigation(
     investigation_id: uuid.UUID,
-    service: InvestigationService = Depends(_get_service),
+    request: Request,
 ) -> None:
     """Delete an investigation by id."""
-    deleted = service.delete_investigation(investigation_id)
+    deleted = await run_with_scoped_service(
+        request,
+        _get_service,
+        InvestigationService,
+        lambda svc: svc.delete_investigation(investigation_id),
+    )
     if not deleted:
         logger.warning("investigation_not_found", id=str(investigation_id))
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
@@ -93,7 +103,7 @@ async def delete_investigation(
     "/{investigation_id}/timeline",
     response_model=list[TimelineEventResponse],
 )
-async def get_investigation_timeline(
+def get_investigation_timeline(
     investigation_id: uuid.UUID,
     service: InvestigationService = Depends(_get_service),
 ) -> list[TimelineEventResponse]:

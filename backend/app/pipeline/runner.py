@@ -60,6 +60,12 @@ class PipelineRunner:
             result = await self._execute_stage(stage, context)
 
             if result == PipelineResult.FAILED:
+                # A stage may have failed mid-transaction (e.g. a DB flush
+                # error caught inside the stage).  Discard that failed
+                # transaction so the terminal finalization in the worker
+                # starts from a clean session.
+                if self._stage_recorder is not None:
+                    await self._stage_recorder.rollback()
                 context.set_state("failed_at", stage.name())
                 break
 
@@ -110,6 +116,7 @@ class PipelineRunner:
                 )
                 context.add_error(stage.name(), str(last_exception), last_exception)
                 if self._stage_recorder and context.execution_id is not None:
+                    await self._stage_recorder.rollback()
                     await self._stage_recorder.record_failed(
                         context.execution_id,
                         stage.name(),
@@ -122,6 +129,7 @@ class PipelineRunner:
                 last_exception = exc
                 context.add_error(stage.name(), str(exc), exc)
                 if self._stage_recorder and context.execution_id is not None:
+                    await self._stage_recorder.rollback()
                     await self._stage_recorder.record_failed(
                         context.execution_id,
                         stage.name(),
@@ -168,7 +176,7 @@ class PipelineRunner:
                         metadata=context.metadata,
                     )
                 elif result == PipelineResult.SKIPPED:
-                    await self._stage_recorder.record_completed(
+                    await self._stage_recorder.record_skipped(
                         context.execution_id,
                         stage.name(),
                     )

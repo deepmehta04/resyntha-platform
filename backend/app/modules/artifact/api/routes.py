@@ -31,7 +31,7 @@ def _get_service(db: Session = Depends(get_db)) -> ArtifactService:
     response_model=ArtifactResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def create_artifact(
+def create_artifact(
     investigation_id: uuid.UUID,
     body: CreateArtifactRequest,
     service: ArtifactService = Depends(_get_service),
@@ -49,7 +49,7 @@ async def create_artifact(
     "/investigations/{investigation_id}/artifacts",
     response_model=list[ArtifactResponse],
 )
-async def list_artifacts(
+def list_artifacts(
     investigation_id: uuid.UUID,
     service: ArtifactService = Depends(_get_service),
 ) -> list[ArtifactResponse]:
@@ -62,7 +62,7 @@ async def list_artifacts(
     "/artifacts/{artifact_id}",
     response_model=ArtifactResponse,
 )
-async def get_artifact(
+def get_artifact(
     artifact_id: uuid.UUID,
     service: ArtifactService = Depends(_get_service),
 ) -> ArtifactResponse:
@@ -79,7 +79,7 @@ async def get_artifact(
     "/artifacts/{artifact_id}",
     response_model=ArtifactResponse,
 )
-async def update_artifact(
+def update_artifact(
     artifact_id: uuid.UUID,
     body: UpdateArtifactRequest,
     service: ArtifactService = Depends(_get_service),

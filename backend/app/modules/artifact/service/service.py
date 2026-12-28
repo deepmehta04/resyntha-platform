@@ -49,11 +49,12 @@ class ArtifactService:
             investigation_id=investigation_id,
             execution_id=request.execution_id,
             artifact_type=request.artifact_type,
+            subtype=request.subtype,
             version=request.version,
             status=status,
             payload=request.payload,
         )
-        saved = self._repository.create(artifact)
+        saved = self._repository.upsert_for_execution(artifact)
         self._session.commit()
         return ArtifactResponse.model_validate(saved)
 

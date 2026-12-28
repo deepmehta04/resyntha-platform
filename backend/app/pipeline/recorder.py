@@ -43,6 +43,13 @@ class StageRecorder(Protocol):
         stage's JSONB column.
         """
 
+    async def record_skipped(
+        self,
+        execution_id: UUID,
+        stage_name: str,
+    ) -> None:
+        """Record that a stage was intentionally skipped."""
+
     async def record_failed(
         self,
         execution_id: UUID,
@@ -50,3 +57,11 @@ class StageRecorder(Protocol):
         error_message: str,
     ) -> None:
         """Record that a stage attempt failed."""
+
+    async def rollback(self) -> None:
+        """Discard any uncommitted/failed transaction state on the session.
+
+        Called by the runner after a stage fails so a poisoned session
+        cannot make every subsequent stage (and its ``record_*`` call)
+        raise ``PendingRollbackError``.
+        """

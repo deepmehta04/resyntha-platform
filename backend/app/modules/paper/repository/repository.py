@@ -47,7 +47,22 @@ class PaperRepository:
         return paper
 
     def create_source(self, source: PaperSource) -> PaperSource:
-        """Persist a new paper source record."""
+        """Persist a paper source record.
+
+        Idempotent — if a source with the same ``(paper_id, provider,
+        provider_identifier)`` already exists it is returned instead of
+        inserting a duplicate. This keeps retried retrieval runs from
+        accumulating duplicate provenance rows.
+        """
+        existing = self._session.scalar(
+            select(PaperSource).where(
+                PaperSource.paper_id == source.paper_id,
+                PaperSource.provider == source.provider,
+                PaperSource.provider_identifier == source.provider_identifier,
+            )
+        )
+        if existing is not None:
+            return existing
         self._session.add(source)
         self._session.flush()
         self._session.refresh(source)

@@ -8,7 +8,7 @@ afterEach(cleanup);
 
 const mockData: OverviewData = {
   total_papers: 150,
-  years_covered: "2020–2024",
+  years_covered: [2020, 2021, 2022, 2023, 2024],
   total_institutions: 45,
   total_technologies: 12,
   total_datasets: 28,
