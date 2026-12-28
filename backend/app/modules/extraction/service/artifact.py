@@ -55,32 +55,16 @@ class ExtractionArtifactBuilder:
             ],
         }
 
-        existing = self._artifact_repo.get_by_investigation_execution_type(
-            investigation_id,
-            execution_id,
-            ArtifactType.KNOWLEDGE_PACKAGE,
-        )
-        if existing is not None:
-            existing.payload = payload
-            existing.status = ArtifactStatus.READY
-            updated = self._artifact_repo.update(existing)
-            logger.info(
-                "knowledge_package_artifact_updated",
-                artifact_id=str(updated.id),
-                investigation_id=str(investigation_id),
-                paper_count=len(knowledge_records),
-            )
-            return updated
-
         artifact = Artifact(
             investigation_id=investigation_id,
             execution_id=execution_id,
             artifact_type=ArtifactType.KNOWLEDGE_PACKAGE,
+            subtype="default",
             payload=payload,
             status=ArtifactStatus.READY,
         )
 
-        created = self._artifact_repo.create(artifact)
+        created = self._artifact_repo.upsert_for_execution(artifact)
         logger.info(
             "knowledge_package_artifact_created",
             artifact_id=str(created.id),

@@ -228,6 +228,7 @@ class IntelligenceStage(PipelineStage):
                 investigation_id=inv_id,
                 request=CreateArtifactRequest(
                     artifact_type=ArtifactType.RESEARCH_LANDSCAPE,
+                    subtype="markdown",
                     execution_id=exec_id,
                     payload=artifact_payload_md,
                 ),
@@ -237,6 +238,7 @@ class IntelligenceStage(PipelineStage):
                 investigation_id=inv_id,
                 request=CreateArtifactRequest(
                     artifact_type=ArtifactType.RESEARCH_LANDSCAPE,
+                    subtype="json",
                     execution_id=exec_id,
                     payload=artifact_payload_json,
                 ),

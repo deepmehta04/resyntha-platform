@@ -17,6 +17,7 @@ class ArtifactResponse(BaseModel):
     investigation_id: uuid.UUID
     execution_id: uuid.UUID | None = None
     artifact_type: ArtifactType
+    subtype: str = "default"
     version: int
     status: ArtifactStatus
     payload: dict | None

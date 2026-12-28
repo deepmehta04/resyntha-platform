@@ -84,19 +84,39 @@ class EmbeddingLifecycle:
         # Check current max version
         current_max = self._vector_repo.get_max_version(investigation_id)
 
-        # Chunk each artifact
-        all_chunks: list = []
+        # Group by (artifact_type, subtype) and select the latest ready revision
+        # per key so re-runs replace stale embeddings from prior versions.
+        grouped: dict[tuple[ArtifactType, str], list] = {}
         for artifact in ready_artifacts:
-            if artifact.version and artifact.version <= current_max:
+            subtype = getattr(artifact, "subtype", None) or "default"
+            grouped.setdefault((artifact.artifact_type, subtype), []).append(artifact)
+
+        latest_per_group: list = []
+        superseded_by_group: dict[tuple[ArtifactType, str], list] = {}
+        for key, group in grouped.items():
+            ordered = sorted(group, key=lambda a: getattr(a, "version", 1) or 1, reverse=True)
+            latest_per_group.append(ordered[0])
+            superseded_by_group[key] = ordered[1:]
+
+        # Chunk each latest artifact whose version exceeds embedded max
+        all_chunks: list = []
+        max_target_version = current_max
+        for artifact in latest_per_group:
+            art_version = getattr(artifact, "version", 1) or 1
+            if art_version <= current_max:
                 stats["artifacts_skipped"] += 1
                 continue
 
-            # Clear stale data for this artifact
+            # Clear stale data for this artifact and any superseded revisions
             self._vector_repo.delete_artifact(investigation_id, artifact.id)
+            subtype = getattr(artifact, "subtype", None) or "default"
+            for old_artifact in superseded_by_group.get((artifact.artifact_type, subtype), []):
+                self._vector_repo.delete_artifact(investigation_id, old_artifact.id)
 
             chunks = self._chunker.chunk_all(investigation_id, [artifact])
             all_chunks.extend(chunks)
             stats["artifacts_processed"] += 1
+            max_target_version = max(max_target_version, art_version)
 
         if not all_chunks:
             stats["duration_ms"] = (time.perf_counter() - start) * 1000
@@ -104,7 +124,7 @@ class EmbeddingLifecycle:
 
         # Generate embeddings in batches
         batch_size = 32
-        version = current_max + 1
+        version = max(current_max + 1, max_target_version)
 
         for i in range(0, len(all_chunks), batch_size):
             batch = all_chunks[i : i + batch_size]
