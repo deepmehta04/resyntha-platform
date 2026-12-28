@@ -58,6 +58,10 @@ quote-style = "double"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --tb=short"
+markers = [
+    "slow: tests that require external model downloads or network access",
+    "live: gated tests against live Neon/Redis/Groq infrastructure (RUN_LIVE_INFRA_TESTS=1)",
+]
 
 [tool.coverage.run]
 source = ["app"]
