@@ -1,13 +1,16 @@
 """Copilot service — investigation-aware research assistant."""
 
+import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractContextManager
 
 from sqlalchemy.orm import Session
 
 from app.core.llm import BaseLLMProvider, ProviderFactory
 from app.core.llm.exceptions import LLMError
+from app.database.session import session_scope
 from app.modules.copilot.classification.classifier import QuestionClassifier
 from app.modules.copilot.classification.models import QuestionAnalysis, QuestionIntent
 from app.modules.copilot.evidence.aggregator import EvidenceAggregator
@@ -125,12 +128,15 @@ class CopilotService:
 
     def __init__(
         self,
-        session: Session,
+        session: Session | None = None,
         llm_provider: BaseLLMProvider | None = None,
+        session_factory: Callable[[], AbstractContextManager[Session]] = session_scope,
     ) -> None:
-        self._copilot_repo = CopilotRepository(session)
-        self._retriever = SemanticRetriever(session)
-        self._fallback_retriever = InvestigationRetriever(session)
+        self._session = session
+        self._session_factory = session_factory
+        self._copilot_repo = CopilotRepository(session) if session is not None else None
+        self._retriever = SemanticRetriever(session) if session is not None else None
+        self._fallback_retriever = InvestigationRetriever(session) if session is not None else None
         self._classifier = QuestionClassifier()
         self._evidence_aggregator = EvidenceAggregator()
         self._citation_grouper = CitationGrouper()
@@ -138,7 +144,6 @@ class CopilotService:
         self._citation_validator = CitationValidator()
         self._confidence_calibrator = ConfidenceCalibrator()
         self._followup_generator = FollowUpGenerator()
-        self._session = session
         if llm_provider is not None:
             self._llm = llm_provider
         else:
@@ -155,19 +160,17 @@ class CopilotService:
         _metrics.copilot_chat_requests_total.inc()
         _answer_start = _time.monotonic()
 
-        conversation = self._copilot_repo.get_conversation_by_investigation(investigation_id)
-        if conversation is None:
-            conversation = self._copilot_repo.create_conversation(investigation_id)
-
         try:
             _r_start = _time.monotonic()
-            retrieved, analysis = self._retrieve_with_fallback(investigation_id, question)
+            conversation_id, retrieved, analysis, history = await asyncio.to_thread(
+                self._prepare_chat_turn,
+                investigation_id,
+                question,
+            )
             _metrics.copilot_retrieval_duration_seconds.observe(_time.monotonic() - _r_start)
         except Exception as exc:
             logger.error("copilot_retrieval_error", error=str(exc)[:500])
             return self._error_response("Failed to retrieve investigation context.")
-
-        history = self._get_history_str(conversation.id)
 
         # Evidence aggregation
         evidence_bundle: EvidenceBundle | None = None
@@ -290,14 +293,13 @@ class CopilotService:
             "evidence_count": len(evidence_bundle.items) if evidence_bundle else 0,
         }
 
-        self._copilot_repo.add_message(conversation.id, "user", question)
-        assistant_msg = self._copilot_repo.add_message(
-            conversation.id,
-            "assistant",
+        assistant_msg = await asyncio.to_thread(
+            self._persist_turn,
+            conversation_id,
+            question,
             answer_result.answer,
-            metadata=message_metadata,
+            message_metadata,
         )
-        self._session.commit()
 
         _metrics.copilot_total_answer_duration_seconds.observe(_time.monotonic() - _answer_start)
         return ChatResponse(
@@ -307,20 +309,18 @@ class CopilotService:
             reasoning=answer_result.reasoning,
             suggested_questions=followup_questions,
             message_id=str(assistant_msg.id),
-            conversation_id=str(conversation.id),
+            conversation_id=str(conversation_id),
         )
 
     async def chat_stream(
         self, investigation_id: uuid.UUID, question: str
     ) -> AsyncIterator[StreamToken | StreamDone | StreamError]:
-        conversation = self._copilot_repo.get_conversation_by_investigation(investigation_id)
-        if conversation is None:
-            conversation = self._copilot_repo.create_conversation(investigation_id)
-
-        history = self._get_history_str(conversation.id)
-
         try:
-            retrieved, analysis = self._retrieve_with_fallback(investigation_id, question)
+            conversation_id, retrieved, analysis, history = await asyncio.to_thread(
+                self._prepare_chat_turn,
+                investigation_id,
+                question,
+            )
         except Exception as exc:
             logger.error("copilot_retrieval_error", error=str(exc)[:500])
             yield StreamError(message="Failed to retrieve investigation context.")
@@ -374,6 +374,9 @@ class CopilotService:
                     full_answer += content
                     yield StreamToken(content=content)
 
+        except asyncio.CancelledError:
+            logger.info("copilot_stream_cancelled", investigation_id=str(investigation_id))
+            raise
         except LLMError as exc:
             logger.error("copilot_stream_llm_error", error=str(exc)[:500])
             yield StreamError(message="The language model encountered an issue. Please try again.")
@@ -437,18 +440,17 @@ class CopilotService:
             "detected_intent": analysis.intent.value,
         }
 
-        self._copilot_repo.add_message(conversation.id, "user", question)
-        assistant_msg = self._copilot_repo.add_message(
-            conversation.id,
-            "assistant",
+        assistant_msg = await asyncio.to_thread(
+            self._persist_turn,
+            conversation_id,
+            question,
             full_answer or answer_text,
-            metadata=message_metadata,
+            message_metadata,
         )
-        self._session.commit()
 
         yield StreamDone(
             message_id=str(assistant_msg.id),
-            conversation_id=str(conversation.id),
+            conversation_id=str(conversation_id),
             citations=citations,
             suggested_questions=suggested_questions,
             confidence=confidence,
@@ -456,15 +458,49 @@ class CopilotService:
         )
 
     def get_history(self, investigation_id: uuid.UUID) -> list[CopilotMessageResponse]:
-        conversation = self._copilot_repo.get_conversation_by_investigation(investigation_id)
-        if conversation is None:
-            return []
-        return [
-            self._serialize_message(message)
-            for message in self._copilot_repo.get_messages(conversation.id)
-        ]
+        if self._session is not None or self._copilot_repo is not None:
+            repo = self._copilot_repo or CopilotRepository(self._session)  # type: ignore[arg-type]
+            conversation = repo.get_conversation_by_investigation(investigation_id)
+            if conversation is None:
+                return []
+            return [
+                self._serialize_message(message) for message in repo.get_messages(conversation.id)
+            ]
+
+        with self._session_factory() as db:
+            repo = CopilotRepository(db)
+            conversation = repo.get_conversation_by_investigation(investigation_id)
+            if conversation is None:
+                return []
+            return [
+                self._serialize_message(message) for message in repo.get_messages(conversation.id)
+            ]
 
     # ── Internal helpers ────────────────────────────────────────
+
+    def _prepare_chat_turn(
+        self,
+        investigation_id: uuid.UUID,
+        question: str,
+    ) -> tuple[uuid.UUID, RetrievalResult, QuestionAnalysis, str]:
+        """Run conversation load, history fetch, and retrieval in one DB unit."""
+        if self._session is not None:
+            conversation = self._get_or_create_conversation(investigation_id)
+            retrieved, analysis = self._retrieve_with_fallback(investigation_id, question)
+            history = self._get_history_str(conversation.id)
+            return conversation.id, retrieved, analysis, history
+
+        with self._session_factory() as db:
+            repo = CopilotRepository(db)
+            conversation = repo.get_conversation_by_investigation(investigation_id)
+            if conversation is None:
+                conversation = repo.create_conversation(investigation_id)
+            conv_id = conversation.id
+            history = self._format_history(repo.get_messages(conv_id))
+            retrieved, analysis = self._retrieve_with_fallback_for_session(
+                db, investigation_id, question
+            )
+            return conv_id, retrieved, analysis, history
 
     def _retrieve_with_fallback(
         self,
@@ -472,28 +508,59 @@ class CopilotService:
         question: str,
     ) -> tuple[RetrievalResult, QuestionAnalysis]:
         """Classify question, then try semantic retriever; fall back to heuristic."""
+        return self._run_retrieval(
+            investigation_id,
+            question,
+            retriever=self._retriever,
+            fallback_retriever=self._fallback_retriever,
+        )
+
+    def _retrieve_with_fallback_for_session(
+        self,
+        db: Session,
+        investigation_id: uuid.UUID,
+        question: str,
+    ) -> tuple[RetrievalResult, QuestionAnalysis]:
+        return self._run_retrieval(
+            investigation_id,
+            question,
+            retriever=self._retriever or SemanticRetriever(db),
+            fallback_retriever=self._fallback_retriever or InvestigationRetriever(db),
+        )
+
+    def _run_retrieval(
+        self,
+        investigation_id: uuid.UUID,
+        question: str,
+        *,
+        retriever: SemanticRetriever | None,
+        fallback_retriever: InvestigationRetriever | None,
+    ) -> tuple[RetrievalResult, QuestionAnalysis]:
         from app.metrics import get_metrics_service
 
         _metrics = get_metrics_service()
 
         analysis = self._classifier.classify(question)
 
-        try:
-            result = self._retriever.retrieve(
-                investigation_id,
-                question,
-                intent=analysis.intent,
-            )
-            if result.sections:
-                _metrics.retrieval_semantic_total.inc()
-                if result.diagnostics is not None:
-                    result.diagnostics.detected_intent = analysis.intent.value
-                return result, analysis
-            reason = result.metadata[0] if result.metadata else "empty_result"
-        except Exception as exc:
-            _metrics.retrieval_failures_total.inc()
-            logger.error("copilot_semantic_error", error=str(exc)[:500])
-            reason = str(exc)[:200]
+        if retriever is not None:
+            try:
+                result = retriever.retrieve(
+                    investigation_id,
+                    question,
+                    intent=analysis.intent,
+                )
+                if result.sections:
+                    _metrics.retrieval_semantic_total.inc()
+                    if result.diagnostics is not None:
+                        result.diagnostics.detected_intent = analysis.intent.value
+                    return result, analysis
+                reason = result.metadata[0] if result.metadata else "empty_result"
+            except Exception as exc:
+                _metrics.retrieval_failures_total.inc()
+                logger.error("copilot_semantic_error", error=str(exc)[:500])
+                reason = str(exc)[:200]
+        else:
+            reason = "no_semantic_retriever"
 
         _metrics.retrieval_heuristic_fallback_total.inc()
         logger.info(
@@ -501,14 +568,57 @@ class CopilotService:
             investigation_id=str(investigation_id),
             reason=reason,
         )
-        fallback_result = self._fallback_retriever.retrieve(investigation_id, question)
+        assert fallback_retriever is not None
+        fallback_result = fallback_retriever.retrieve(investigation_id, question)
         if fallback_result.diagnostics is not None:
             fallback_result.diagnostics.retriever_type = "heuristic"
             fallback_result.diagnostics.detected_intent = analysis.intent.value
         return fallback_result, analysis
 
+    def _get_or_create_conversation(self, investigation_id: uuid.UUID):
+        assert self._copilot_repo is not None
+        conversation = self._copilot_repo.get_conversation_by_investigation(investigation_id)
+        if conversation is None:
+            conversation = self._copilot_repo.create_conversation(investigation_id)
+        return conversation
+
+    def _persist_turn(
+        self,
+        conversation_id: uuid.UUID,
+        question: str,
+        answer_text: str,
+        message_metadata: dict,
+    ):
+        if self._session is not None or self._copilot_repo is not None:
+            assert self._copilot_repo is not None and self._session is not None
+            self._copilot_repo.add_message(conversation_id, "user", question)
+            assistant_msg = self._copilot_repo.add_message(
+                conversation_id,
+                "assistant",
+                answer_text,
+                metadata=message_metadata,
+            )
+            self._session.commit()
+            return assistant_msg
+
+        with self._session_factory() as db:
+            repo = CopilotRepository(db)
+            repo.add_message(conversation_id, "user", question)
+            assistant_msg = repo.add_message(
+                conversation_id,
+                "assistant",
+                answer_text,
+                metadata=message_metadata,
+            )
+            db.flush()
+            return assistant_msg
+
     def _get_history_str(self, conversation_id: uuid.UUID) -> str:
-        messages = self._copilot_repo.get_messages(conversation_id)
+        assert self._copilot_repo is not None
+        return self._format_history(self._copilot_repo.get_messages(conversation_id))
+
+    @staticmethod
+    def _format_history(messages) -> str:
         lines: list[str] = []
         for msg in messages:
             prefix = "User" if msg.role == "user" else "Assistant"

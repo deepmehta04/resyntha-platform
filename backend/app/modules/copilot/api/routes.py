@@ -1,13 +1,12 @@
 import asyncio
+import time
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.llm.factory import ProviderFactory
-from app.database.dependencies import get_db
 from app.modules.copilot.schemas.request import ChatRequest
 from app.modules.copilot.schemas.response import (
     ChatResponse,
@@ -23,13 +22,13 @@ router = APIRouter(prefix="/investigations/{investigation_id}/copilot", tags=["c
 logger = get_logger(__name__)
 
 
-def _get_service(db: Session = Depends(get_db)) -> CopilotService:
+def _get_service() -> CopilotService:
     provider = ProviderFactory.create(get_settings().LLM_PROVIDER)
-    return CopilotService(db, llm_provider=provider)
+    return CopilotService(session=None, llm_provider=provider)
 
 
 @router.get("/messages", response_model=list[CopilotMessageResponse])
-async def messages(
+def messages(
     investigation_id: uuid.UUID,
     service: CopilotService = Depends(_get_service),
 ) -> list[CopilotMessageResponse]:
@@ -75,19 +74,42 @@ async def chat(
 async def chat_stream(
     investigation_id: uuid.UUID,
     body: ChatRequest,
+    request: Request,
     service: CopilotService = Depends(_get_service),
 ) -> StreamingResponse:
+    settings = get_settings()
+
     async def event_generator():
-        async for event in service.chat_stream(investigation_id, body.question):
-            if isinstance(event, StreamToken):
-                yield f"data: {event.model_dump_json()}\n\n"
-            elif isinstance(event, StreamDone):
-                yield f"data: {event.model_dump_json()}\n\n"
-            elif isinstance(event, StreamError):
-                yield f"data: {event.model_dump_json()}\n\n"
+        stream = service.chat_stream(investigation_id, body.question)
+        try:
+            async for event in stream:
+                if await request.is_disconnected():
+                    logger.info(
+                        "copilot_stream_client_disconnected",
+                        investigation_id=str(investigation_id),
+                    )
+                    break
+                if isinstance(event, (StreamToken, StreamDone, StreamError)):
+                    yield f"data: {event.model_dump_json()}\n\n"
+        except asyncio.CancelledError:
+            logger.info(
+                "copilot_stream_request_cancelled",
+                investigation_id=str(investigation_id),
+            )
+            raise
+        except Exception as exc:
+            logger.error("copilot_stream_unhandled_error", error=str(exc)[:500])
+            err = StreamError(message="An unexpected streaming error occurred.")
+            yield f"data: {err.model_dump_json()}\n\n"
+        finally:
+            await stream.aclose()
 
     return StreamingResponse(
-        _with_timeout(event_generator()),
+        _with_timeout(
+            event_generator(),
+            idle_timeout=settings.STREAM_IDLE_TIMEOUT_SECONDS,
+            overall_timeout=settings.STREAM_OVERALL_TIMEOUT_SECONDS,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -97,14 +119,26 @@ async def chat_stream(
     )
 
 
-async def _with_timeout(agen):
-    """Wrap an async generator with a 120-second timeout per yield."""
+async def _with_timeout(
+    agen,
+    idle_timeout: float = 120.0,
+    overall_timeout: float = 300.0,
+):
+    """Wrap an async generator with idle + overall deadlines and clean teardown."""
+    deadline = time.monotonic() + overall_timeout
     try:
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                yield f"data: {StreamError(message='Stream timed out').model_dump_json()}\n\n"
+                return
+            wait_seconds = min(idle_timeout, remaining)
             try:
-                item = await asyncio.wait_for(agen.__anext__(), timeout=120)
+                item = await asyncio.wait_for(agen.__anext__(), timeout=wait_seconds)
                 yield item
             except StopAsyncIteration:
                 return
     except TimeoutError:
-        yield (f"data: {StreamError(error='Stream timed out').model_dump_json()}\n\n")
+        yield f"data: {StreamError(message='Stream timed out').model_dump_json()}\n\n"
+    finally:
+        await agen.aclose()

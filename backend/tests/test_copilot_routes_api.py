@@ -80,3 +80,58 @@ def test_get_history_returns_ordered_messages(
     assert [message["id"] for message in body] == ["msg-1", "msg-2"]
     assert body[1]["sources"][0]["paper_title"] == "Paper One"
     assert body[1]["suggested_questions"] == ["What methods dominate?"]
+
+
+def test_with_timeout_emits_valid_stream_error_and_closes_generator() -> None:
+    import asyncio
+    import json
+
+    from app.modules.copilot.api.routes import _with_timeout
+
+    closed = False
+
+    async def slow_gen():
+        nonlocal closed
+        try:
+            await asyncio.sleep(1.0)
+            yield "data: never\n\n"
+        finally:
+            closed = True
+
+    async def collect() -> list[str]:
+        items: list[str] = []
+        async for chunk in _with_timeout(slow_gen(), idle_timeout=0.01, overall_timeout=1.0):
+            items.append(chunk)
+        return items
+
+    chunks = asyncio.run(collect())
+    assert len(chunks) == 1
+    assert chunks[0].startswith("data: ")
+    payload = json.loads(chunks[0][len("data: ") :].strip())
+    assert payload == {"type": "error", "message": "Stream timed out"}
+    assert closed is True
+
+
+def test_get_db_sync_generator_commits_and_rolls_back() -> None:
+    from unittest.mock import patch
+
+    from app.database.dependencies import get_db
+
+    fake_session = MagicMock()
+    with patch("app.database.dependencies.SessionLocal", return_value=fake_session):
+        gen = get_db()
+        yielded = next(gen)
+        assert yielded is fake_session
+        with pytest.raises(StopIteration):
+            next(gen)
+        fake_session.commit.assert_called_once()
+        fake_session.close.assert_called_once()
+
+    fake_session_err = MagicMock()
+    with patch("app.database.dependencies.SessionLocal", return_value=fake_session_err):
+        gen_err = get_db()
+        next(gen_err)
+        with pytest.raises(RuntimeError):
+            gen_err.throw(RuntimeError("boom"))
+        fake_session_err.rollback.assert_called_once()
+        fake_session_err.close.assert_called_once()

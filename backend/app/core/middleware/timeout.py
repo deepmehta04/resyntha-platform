@@ -44,8 +44,20 @@ async def _send_504(send: Send) -> None:
     )
 
 
+def _is_streaming_path(path: str) -> bool:
+    """Return True for SSE / long-lived streaming endpoints."""
+    return path.rstrip("/").endswith("/chat/stream")
+
+
 class TimeoutMiddleware:
-    """ASGI middleware that enforces a per-request wall-clock timeout."""
+    """ASGI middleware that enforces a per-request wall-clock timeout.
+
+    SSE streaming routes receive ``STREAM_OVERALL_TIMEOUT_SECONDS`` instead
+    of ``REQUEST_TIMEOUT_SECONDS`` so long-lived streams are still bounded
+    by an explicit overall deadline without aborting at the 30s ordinary
+    request limit.  If ``http.response.start`` has already been emitted when
+    a timeout fires, no duplicate ``504`` response start is sent.
+    """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -55,19 +67,33 @@ class TimeoutMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = scope.get("path", "")
         settings = get_settings()
-        timeout = settings.REQUEST_TIMEOUT_SECONDS
+        timeout = (
+            settings.STREAM_OVERALL_TIMEOUT_SECONDS
+            if _is_streaming_path(path)
+            else settings.REQUEST_TIMEOUT_SECONDS
+        )
+        response_started = False
+
+        async def send_wrapper(message: dict) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
 
         try:
             await asyncio.wait_for(
-                self.app(scope, receive, send),
+                self.app(scope, receive, send_wrapper),
                 timeout=timeout,
             )
         except TimeoutError:
             logger.warning(
                 "request_timeout",
-                path=scope.get("path", ""),
+                path=path,
                 method=scope.get("method", ""),
                 timeout_seconds=timeout,
+                response_started=response_started,
             )
-            await _send_504(send)
+            if not response_started:
+                await _send_504(send)
