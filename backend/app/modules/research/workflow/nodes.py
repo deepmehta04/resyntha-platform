@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.contracts import (
@@ -35,12 +36,14 @@ from app.modules.execution.ownership import (
     ExecutionOwnershipContext,
     is_execution_cancelled,
 )
+from app.modules.paper.domain.models import InvestigationPaper
 from app.modules.paper.service.service import PaperService
 from app.modules.research.agents.planning import ResearchPlanningAgent
 from app.modules.research.agents.refinement import QueryRefinementAgent
 from app.modules.research.agents.sufficiency import EvidenceSufficiencyAgent
 from app.modules.research.agents.synthesis import ResearchSynthesisAgent
 from app.modules.research.validation.citation_verifier import CitationVerifier
+from app.modules.research.workflow.exceptions import SourceDiscoveryProviderError
 from app.modules.research.workflow.state import (
     AgenticResearchState,
     WorkflowTerminalOutcome,
@@ -183,6 +186,10 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         remaining_slots = max(0, state["max_total_papers"] - len(existing_refs))
         collected_papers: list[Paper] = []
         provider_runs: list[dict[str, Any]] = []
+        queries_attempted = 0
+        total_outage_queries = 0
+        any_provider_succeeded = False
+        failed_provider_names: list[str] = []
 
         for query in pending:
             _check_guard(deps, state)
@@ -191,6 +198,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
                 continue
             executed.append(query)
             executed_norm.add(norm)
+            queries_attempted += 1
 
             if remaining_slots <= 0:
                 break
@@ -200,6 +208,18 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
                 min(state["paper_limit"], remaining_slots),
             )
             provider_runs.append({"query": query, "metrics": metrics})
+
+            providers_info = metrics.get("providers") or {}
+            if providers_info:
+                query_succeeded = any(bool(info.get("success")) for info in providers_info.values())
+                if query_succeeded:
+                    any_provider_succeeded = True
+                else:
+                    total_outage_queries += 1
+                    for pname, info in providers_info.items():
+                        if not info.get("success") and pname not in failed_provider_names:
+                            failed_provider_names.append(str(pname))
+
             for paper in papers:
                 key = _dedup_paper_key(paper)
                 if key in known_titles_or_dois:
@@ -210,15 +230,22 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
                 if remaining_slots <= 0:
                     break
 
+        if (
+            queries_attempted > 0
+            and not any_provider_succeeded
+            and total_outage_queries == queries_attempted
+            and not collected_papers
+        ):
+            raise SourceDiscoveryProviderError(
+                "All retrieval providers failed across executed search queries",
+                failed_providers=failed_provider_names,
+            )
+
         validation_summary = state.get("validation_summary")
         validated_papers = list(state.get("validated_papers") or [])
 
         if collected_papers:
             val_result = deps.validation_service.validate_papers(collected_papers)
-            val_by_title = {
-                " ".join(str(v.get("paper", {}).get("title", "")).lower().split()): v
-                for v in val_result.validated_papers
-            }
             validated_papers.extend(val_result.validated_papers)
 
             # Scoped DB transaction ONLY for deterministic Paper persistence under fence.
@@ -231,16 +258,16 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
                 dtos = [PaperDTO.model_validate(p.model_dump()) for p in collected_papers]
                 persisted_ids = paper_service.persist_retrieved_papers(ctx.investigation_id, dtos)
 
-            for paper, pid in zip(collected_papers, persisted_ids, strict=True):
+            for paper, pid, val_entry in zip(
+                collected_papers, persisted_ids, val_result.validated_papers, strict=True
+            ):
                 pid_str = str(pid)
                 if pid_str not in existing_paper_ids:
                     existing_paper_ids.append(pid_str)
-                norm_title = " ".join(paper.title.lower().split())
-                val_entry = val_by_title.get(norm_title, {})
                 existing_refs.append(
                     WorkflowEvidenceRef(
                         paper_id=pid,
-                        title=paper.title[:500],
+                        title=(paper.title.strip() or "(untitled)")[:500],
                         abstract_snippet=(paper.abstract or "")[:1200],
                         year=paper.year,
                         venue=paper.venue[:255] if paper.venue else None,
@@ -395,8 +422,9 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
             if r.get("validation_status", "valid") != "invalid"
         ]
         if not refs:
-            refs = [WorkflowEvidenceRef.model_validate(r) for r in state["evidence_refs"]]
+            raise ValueError("Cannot synthesize with zero usable evidence references")
 
+        supplied_ids = [str(ref.paper_id) for ref in refs]
         synth_out, model_latency = await deps.synthesis_agent.synthesize(
             SynthesisInput(
                 context=ctx,
@@ -414,6 +442,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         )
         return {
             "synthesis": synth_out.model_dump(mode="json"),
+            "synthesis_evidence_ids": supplied_ids,
             "token_usage": _accumulate_usage(state, synth_out.usage, model_latency),
             "node_latencies_ms": _record_node_latency(state, "synthesize_research", start),
         }
@@ -427,7 +456,20 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         if synth_raw is None:
             raise ValueError("Missing synthesis output during citation validation")
         synthesis = ResearchSynthesisOutput.model_validate(synth_raw)
-        known_ids = [uuid.UUID(pid) for pid in state["paper_ids"]]
+
+        # Restrict valid citations strictly to papers BOTH supplied to SynthesisInput
+        # AND attached in DB to the current investigation (prevents cross-investigation
+        # leaks and prevents citing un-supplied corpus history).
+        supplied_ids = {uuid.UUID(pid) for pid in (state.get("synthesis_evidence_ids") or [])}
+        with deps.session_factory() as db:
+            db_investigation_ids = set(
+                db.scalars(
+                    select(InvestigationPaper.paper_id).where(
+                        InvestigationPaper.investigation_id == ctx.investigation_id
+                    )
+                ).all()
+            )
+        known_ids = [pid for pid in supplied_ids if pid in db_investigation_ids]
 
         ver_out = deps.citation_verifier.verify_synthesis(
             context=ctx,

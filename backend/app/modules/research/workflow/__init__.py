@@ -1,5 +1,6 @@
 """Bounded LangGraph workflow orchestration for Resyntha research."""
 
+from app.modules.research.workflow.exceptions import SourceDiscoveryProviderError
 from app.modules.research.workflow.executor import (
     AgenticWorkflowExecutor,
     AgenticWorkflowResult,
@@ -24,6 +25,7 @@ __all__ = [
     "AgenticWorkflowDependencies",
     "AgenticWorkflowExecutor",
     "AgenticWorkflowResult",
+    "SourceDiscoveryProviderError",
     "WorkflowStateSnapshot",
     "WorkflowTerminalOutcome",
     "WorkflowTokenUsage",

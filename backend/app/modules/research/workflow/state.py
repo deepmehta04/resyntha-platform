@@ -74,6 +74,7 @@ class AgenticResearchState(TypedDict):
     validated_papers: list[dict[str, Any]]
     sufficiency: dict[str, Any] | None
     refinement_history: list[dict[str, Any]]
+    synthesis_evidence_ids: list[str]
     synthesis: dict[str, Any] | None
     citation_verification: dict[str, Any] | None
     persisted_artifact_ids: dict[str, str]
@@ -130,6 +131,7 @@ def build_initial_state(
         validated_papers=[],
         sufficiency=None,
         refinement_history=[],
+        synthesis_evidence_ids=[],
         synthesis=None,
         citation_verification=None,
         persisted_artifact_ids={},

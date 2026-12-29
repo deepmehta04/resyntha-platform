@@ -2,10 +2,36 @@
 
 import uuid
 from datetime import datetime
+from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.modules.execution.domain.models import ExecutionStageStatus, ExecutionStatus
+
+
+class ExecutionOutcome(StrEnum):
+    """Machine-readable API outcome distinguishing lifecycle from research result."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    RETRY_SCHEDULED = "retry_scheduled"
+    SUCCEEDED = "succeeded"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    CITATION_VALIDATION_FAILED = "citation_validation_failed"
+    STRUCTURED_OUTPUT_FAILED = "invalid_structured_output"
+    RETRY_EXHAUSTED = "retry_exhausted"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+_RETRY_EXHAUSTED_REASONS = frozenset(
+    {
+        "worker_max_attempts_exhausted",
+        "running_max_attempts_exhausted",
+        "pending_max_attempts_exhausted",
+        "pending_max_recovery_attempts_exhausted",
+    }
+)
 
 
 class ExecutionResponse(BaseModel):
@@ -16,6 +42,9 @@ class ExecutionResponse(BaseModel):
     id: uuid.UUID
     investigation_id: uuid.UUID
     status: ExecutionStatus
+    outcome: ExecutionOutcome = ExecutionOutcome.PENDING
+    workflow_mode: str = "legacy"
+    failure_reason: str | None = None
     trigger: str
     created_by: str | None
     started_at: datetime | None
@@ -29,6 +58,45 @@ class ExecutionResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     metadata: dict = Field(default={}, validation_alias="_metadata")
+
+    @model_validator(mode="after")
+    def _derive_outcome_fields(self) -> "ExecutionResponse":
+        meta = self.metadata or {}
+        raw_mode = meta.get("workflow_mode")
+        self.workflow_mode = raw_mode if isinstance(raw_mode, str) and raw_mode else "legacy"
+
+        raw_reason = meta.get("failure_reason")
+        self.failure_reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
+
+        if self.status == ExecutionStatus.PENDING:
+            self.outcome = ExecutionOutcome.PENDING
+        elif self.status == ExecutionStatus.RUNNING:
+            self.outcome = (
+                ExecutionOutcome.RETRY_SCHEDULED
+                if self.retry_after is not None
+                else ExecutionOutcome.RUNNING
+            )
+        elif self.status == ExecutionStatus.CANCELLED:
+            self.outcome = ExecutionOutcome.CANCELLED
+        elif self.status == ExecutionStatus.COMPLETED:
+            insufficient = bool(meta.get("insufficient_evidence")) or (
+                meta.get("terminal_outcome") == ExecutionOutcome.INSUFFICIENT_EVIDENCE.value
+            )
+            self.outcome = (
+                ExecutionOutcome.INSUFFICIENT_EVIDENCE
+                if insufficient
+                else ExecutionOutcome.SUCCEEDED
+            )
+        elif self.status == ExecutionStatus.FAILED:
+            if self.failure_reason == ExecutionOutcome.CITATION_VALIDATION_FAILED.value:
+                self.outcome = ExecutionOutcome.CITATION_VALIDATION_FAILED
+            elif self.failure_reason == ExecutionOutcome.STRUCTURED_OUTPUT_FAILED.value:
+                self.outcome = ExecutionOutcome.STRUCTURED_OUTPUT_FAILED
+            elif self.failure_reason in _RETRY_EXHAUSTED_REASONS:
+                self.outcome = ExecutionOutcome.RETRY_EXHAUSTED
+            else:
+                self.outcome = ExecutionOutcome.FAILED
+        return self
 
 
 class ExecutionStageResponse(BaseModel):
