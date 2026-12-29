@@ -118,7 +118,10 @@ async def retrieve_papers(
                 try:
                     execution_service.update_metadata(
                         execution.id,
-                        {"error": f"Failed to enqueue retrieval job: {err_type}"},
+                        {
+                            "failure_reason": "enqueue_failed",
+                            "error": f"Failed to enqueue retrieval job: {err_type}",
+                        },
                     )
                     execution_service.update_execution(
                         execution.id,

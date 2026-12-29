@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 
 from sqlalchemy.orm import Session
 
@@ -31,6 +32,17 @@ _TERMINAL_STAGE_STATUSES = (
 )
 
 EnqueueFn = Callable[[str, str, str, int], Awaitable[str]]
+
+
+class RecoveryFailureReason(StrEnum):
+    """Machine-readable failure reasons persisted in execution metadata."""
+
+    RUNNING_STAGE_FAILED = "running_stage_failed"
+    RUNNING_MAX_ATTEMPTS_EXHAUSTED = "running_max_attempts_exhausted"
+    RUNNING_INVALID_METADATA = "running_invalid_metadata"
+    PENDING_MAX_RECOVERY_ATTEMPTS_EXHAUSTED = "pending_max_recovery_attempts_exhausted"
+    PENDING_MAX_ATTEMPTS_EXHAUSTED = "pending_max_attempts_exhausted"
+    PENDING_INVALID_METADATA = "pending_invalid_metadata"
 
 
 @dataclass
@@ -91,6 +103,7 @@ class ExecutionRecoveryService:
         pending_grace_seconds: float = 60.0,
         now: datetime | None = None,
         limit: int = 50,
+        pending_limit: int | None = None,
         enqueue_fn: EnqueueFn | None = None,
     ) -> RecoveryReport:
         """Sweep stale RUNNING and abandoned PENDING executions one locked row per tx.
@@ -98,16 +111,22 @@ class ExecutionRecoveryService:
         Locking and committing one execution per iteration ensures
         ``FOR UPDATE SKIP LOCKED`` partitions work cleanly across concurrent
         sweeps without dropping row locks mid-batch.
+
+        Phase A (RUNNING) and Phase B (PENDING) each receive their own scan
+        budget (``limit`` and ``pending_limit or limit``) so a sustained stale
+        RUNNING backlog cannot starve abandoned PENDING reconciliation.
         """
         from app.workers.retrieval_job import _finalize_execution
 
         current_time = now if now is not None else _current_db_time(self._session)
         report = RecoveryReport()
+        running_scanned = 0
+        effective_pending_limit = pending_limit if pending_limit is not None else limit
         seen_ids: list[uuid.UUID] = []
         expected_stages: Sequence[str] = registry.stage_names(self._pipeline_name)
 
         # ── Phase A: Stale / unleased RUNNING executions ──────────────
-        while report.scanned < limit:
+        while running_scanned < limit:
             batch = list(
                 self._exec_repo.list_stale_running(
                     now=current_time,
@@ -125,6 +144,7 @@ class ExecutionRecoveryService:
             ownership_version = execution.ownership_version
             meta = dict(execution._metadata or {})
             seen_ids.append(exec_id)
+            running_scanned += 1
             report.scanned += 1
 
             stages = list(self._stage_repo.list_by_execution(exec_id))
@@ -140,13 +160,22 @@ class ExecutionRecoveryService:
                 has_failed = any(s.status == ExecutionStageStatus.FAILED for s in stages)
                 has_partial = any(s.status == ExecutionStageStatus.PARTIAL_SUCCESS for s in stages)
                 target_status = ExecutionStatus.FAILED if has_failed else ExecutionStatus.COMPLETED
+                final_msg = "Retrieval failed" if has_failed else "Investigation completed"
+                final_meta: dict[str, object] | None = None
+                if has_failed:
+                    final_meta = {
+                        "failure_reason": RecoveryFailureReason.RUNNING_STAGE_FAILED.value,
+                        "error": final_msg,
+                    }
+                elif has_partial:
+                    final_meta = {"partial": True}
                 finalized = _finalize_execution(
                     self._session,
                     exec_id,
                     inv_id,
                     target_status,
-                    message="Retrieval failed" if has_failed else "Investigation completed",
-                    extra_metadata={"partial": True} if has_partial and not has_failed else None,
+                    message=final_msg,
+                    extra_metadata=final_meta,
                 )
                 if finalized:
                     if has_failed:
@@ -159,15 +188,21 @@ class ExecutionRecoveryService:
 
             # 2. Retry budget exhausted: finalize cleanly as FAILED.
             if attempt_number >= max_attempts:
+                exhausted_msg = (
+                    f"Execution lease expired after {attempt_number} attempts (max={max_attempts})"
+                )
                 finalized = _finalize_execution(
                     self._session,
                     exec_id,
                     inv_id,
                     ExecutionStatus.FAILED,
-                    message=(
-                        f"Execution lease expired after {attempt_number} "
-                        f"attempts (max={max_attempts})"
-                    ),
+                    message=exhausted_msg,
+                    extra_metadata={
+                        "failure_reason": (
+                            RecoveryFailureReason.RUNNING_MAX_ATTEMPTS_EXHAUSTED.value
+                        ),
+                        "error": exhausted_msg,
+                    },
                 )
                 if finalized:
                     report.failed_max_attempts += 1
@@ -178,12 +213,17 @@ class ExecutionRecoveryService:
             # 3. Reclaimable mid-pipeline crash: inspect persisted enqueue parameters.
             params = _extract_recovery_params(meta)
             if params is None:
+                invalid_meta_msg = "Execution lease expired without recoverable query metadata"
                 finalized = _finalize_execution(
                     self._session,
                     exec_id,
                     inv_id,
                     ExecutionStatus.FAILED,
-                    message="Execution lease expired without recoverable query metadata",
+                    message=invalid_meta_msg,
+                    extra_metadata={
+                        "failure_reason": RecoveryFailureReason.RUNNING_INVALID_METADATA.value,
+                        "error": invalid_meta_msg,
+                    },
                 )
                 if finalized:
                     report.failed_missing_metadata += 1
@@ -237,7 +277,7 @@ class ExecutionRecoveryService:
                 report.requeued += 1
 
         # ── Phase B: Abandoned PENDING executions ─────────────────────
-        while report.scanned < limit:
+        while report.pending_scanned < effective_pending_limit:
             pending_batch = list(
                 self._exec_repo.list_stale_pending(
                     pending_timeout_seconds=pending_timeout_seconds,
@@ -264,12 +304,19 @@ class ExecutionRecoveryService:
             # 1. Missing or malformed query metadata (including legacy PENDING rows).
             params = _extract_recovery_params(meta)
             if params is None:
+                pending_invalid_msg = (
+                    "Abandoned PENDING execution missing recoverable query metadata"
+                )
                 finalized = _finalize_execution(
                     self._session,
                     exec_id,
                     inv_id,
                     ExecutionStatus.FAILED,
-                    message="Abandoned PENDING execution missing recoverable query metadata",
+                    message=pending_invalid_msg,
+                    extra_metadata={
+                        "failure_reason": RecoveryFailureReason.PENDING_INVALID_METADATA.value,
+                        "error": pending_invalid_msg,
+                    },
                 )
                 if finalized:
                     report.failed_missing_metadata += 1
@@ -279,16 +326,48 @@ class ExecutionRecoveryService:
                 continue
 
             # 2. Exceeded bounded pending recovery budget or worker attempt budget.
-            if pending_attempts >= max_pending_attempts or attempt_number >= max_attempts:
+            if pending_attempts >= max_pending_attempts:
+                pending_exhausted_msg = (
+                    f"Abandoned PENDING execution exceeded max recovery attempts "
+                    f"({pending_attempts}/{max_pending_attempts})"
+                )
                 finalized = _finalize_execution(
                     self._session,
                     exec_id,
                     inv_id,
                     ExecutionStatus.FAILED,
-                    message=(
-                        f"Abandoned PENDING execution exceeded max recovery attempts "
-                        f"({pending_attempts}/{max_pending_attempts})"
-                    ),
+                    message=pending_exhausted_msg,
+                    extra_metadata={
+                        "failure_reason": (
+                            RecoveryFailureReason.PENDING_MAX_RECOVERY_ATTEMPTS_EXHAUSTED.value
+                        ),
+                        "error": pending_exhausted_msg,
+                    },
+                )
+                if finalized:
+                    report.failed_max_attempts += 1
+                    report.pending_failed_max_attempts += 1
+                else:
+                    self._session.rollback()
+                continue
+
+            if attempt_number >= max_attempts:
+                attempt_exhausted_msg = (
+                    f"Abandoned PENDING execution exceeded worker max attempts "
+                    f"({attempt_number}/{max_attempts})"
+                )
+                finalized = _finalize_execution(
+                    self._session,
+                    exec_id,
+                    inv_id,
+                    ExecutionStatus.FAILED,
+                    message=attempt_exhausted_msg,
+                    extra_metadata={
+                        "failure_reason": (
+                            RecoveryFailureReason.PENDING_MAX_ATTEMPTS_EXHAUSTED.value
+                        ),
+                        "error": attempt_exhausted_msg,
+                    },
                 )
                 if finalized:
                     report.failed_max_attempts += 1

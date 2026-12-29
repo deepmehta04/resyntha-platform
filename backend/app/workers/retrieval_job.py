@@ -777,14 +777,19 @@ async def retrieval_job(
         )
         if effective_attempt >= MAX_RETRIES:
             try:
+                permanent_msg = (
+                    f"Pipeline failed after {effective_attempt} attempts: {type(exc).__name__}"
+                )
                 _finalize_execution(
                     session,
                     execution_id,
                     investigation_id,
                     ExecutionStatus.FAILED,
-                    message=(
-                        f"Pipeline failed after {effective_attempt} attempts: {type(exc).__name__}"
-                    ),
+                    message=permanent_msg,
+                    extra_metadata={
+                        "failure_reason": "worker_max_attempts_exhausted",
+                        "error": permanent_msg,
+                    },
                     ownership=ownership,
                 )
             except (StaleOwnershipError, ExecutionCancelledError):
