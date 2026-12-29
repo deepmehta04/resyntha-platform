@@ -335,3 +335,19 @@ class TestParseRetrievalProviders:
         assert result == ["unknown_provider"]
         captured = capsys.readouterr()
         assert "unknown_retrieval_provider" in captured.out
+
+    def test_pending_recovery_settings_validation(self) -> None:
+        from app.config import get_settings
+        from app.config.validation import ConfigurationError, validate_settings
+
+        s = get_settings()
+        assert s.PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS == 120.0
+        assert s.PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS == 3
+
+        bad_timeout = s.model_copy(update={"PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS": 0.0})
+        with pytest.raises(ConfigurationError):
+            validate_settings(bad_timeout)
+
+        bad_attempts = s.model_copy(update={"PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS": 0})
+        with pytest.raises(ConfigurationError):
+            validate_settings(bad_attempts)

@@ -24,14 +24,25 @@ from app.modules.artifact.schemas.request import (
 from app.modules.artifact.schemas.response import (
     ArtifactResponse,
 )
+from app.modules.execution.ownership import ExecutionOwnershipContext
 
 
 class ArtifactService:
     """Encapsulates artifact business logic."""
 
-    def __init__(self, session: Session) -> None:
-        self._repository = ArtifactRepository(session)
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
+        self._repository = ArtifactRepository(session, ownership=ownership)
         self._session = session
+        self._ownership = ownership
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._ownership = ownership
+        self._repository.set_ownership(ownership)
 
     def create_artifact(
         self,
@@ -54,7 +65,10 @@ class ArtifactService:
             status=status,
             payload=request.payload,
         )
-        saved = self._repository.upsert_for_execution(artifact)
+        saved = self._repository.upsert_for_execution(
+            artifact,
+            ownership=self._ownership,
+        )
         self._session.commit()
         return ArtifactResponse.model_validate(saved)
 

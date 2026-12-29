@@ -195,3 +195,99 @@ def test_live_retrieval_service_search() -> None:
             await service.aclose()
 
     asyncio.run(_run())
+
+
+def test_live_arq_reclaims_abandoned_pending_with_duplicate_jobs() -> None:
+    """Controlled live Redis/ARQ test: recovery enqueues abandoned PENDING and duplicate job is safely ignored."""
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from arq import create_pool
+    from arq.worker import Worker, func
+
+    from app.modules.execution.domain.models import ExecutionStatus
+    from app.modules.execution.recovery import ExecutionRecoveryService
+    from app.modules.execution.service.service import ExecutionService
+    from app.workers.worker import _redis_settings
+    from tests.test_execution_ownership_and_recovery import _seed, _sqlite_session_factory
+
+    redis_settings = _redis_settings()
+    if redis_settings is None:
+        pytest.skip("REDIS_URL not configured")
+
+    factory = _sqlite_session_factory()
+    now = datetime.now(UTC)
+    with factory() as setup_db:
+        inv, execution = _seed(
+            setup_db,
+            exec_status=ExecutionStatus.PENDING,
+            metadata={"query": "live arq pending recovery", "paper_limit": 3},
+        )
+        execution.created_at = now - timedelta(minutes=5)
+        setup_db.commit()
+        inv_id = inv.id
+        exec_id = execution.id
+
+    async def _claim_and_complete(ctx: dict, eid: str, iid: str, q: str, lim: int) -> str:
+        with factory() as db:
+            svc = ExecutionService(db)
+            claim = svc.claim_execution(
+                uuid.UUID(eid),
+                owner_token=f"live-arq-{ctx.get('job_id', '')}",
+                lease_ttl_seconds=60.0,
+            )
+            if claim is None:
+                return "duplicate_skipped"
+            return f"claimed:v{claim.ownership_version}:a{claim.attempt_number}"
+
+    async def _run() -> None:
+        queue_name = f"resyntha:live-pending-probe:{uuid.uuid4().hex}"
+        pool = await create_pool(redis_settings, default_queue_name=queue_name)
+
+        async def _enqueue(eid: str, iid: str, q: str, lim: int) -> str:
+            job = await pool.enqueue_job(
+                "_claim_and_complete",
+                eid,
+                iid,
+                q,
+                lim,
+                _queue_name=queue_name,
+            )
+            return job.job_id if job else ""
+
+        worker = Worker(
+            functions=[func(_claim_and_complete, name="_claim_and_complete")],
+            redis_settings=redis_settings,
+            queue_name=queue_name,
+            burst=True,
+            poll_delay=0.05,
+            handle_signals=False,
+        )
+        try:
+            # 1. Recovery detects abandoned PENDING row and enqueues via live Redis
+            with factory() as rec_db:
+                report = await ExecutionRecoveryService(rec_db).recover_stale_executions(
+                    pending_timeout_seconds=120.0,
+                    now=now,
+                    enqueue_fn=_enqueue,
+                )
+                assert report.pending_requeued == 1
+
+            # 2. Enqueue a duplicate job for the same execution_id directly into Redis
+            dup_job_id = await _enqueue(str(exec_id), str(inv_id), "live arq pending recovery", 3)
+            assert dup_job_id
+
+            # 3. ARQ worker processes both jobs: strictly 1 claims, 1 skips
+            await worker.async_run()
+            with factory() as verify_db:
+                row = ExecutionService(verify_db).get_execution(exec_id)
+                assert row is not None
+                assert row.status == ExecutionStatus.RUNNING
+                assert row.attempt_number == 1
+                assert row.ownership_version == 2
+        finally:
+            await pool.delete(queue_name)
+            await worker.close()
+            await pool.aclose()
+
+    asyncio.run(_run())

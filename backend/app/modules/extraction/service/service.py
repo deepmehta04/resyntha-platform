@@ -15,13 +15,23 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.contracts import (
+    ContractError,
+    EvidenceExtractionInput,
+    EvidenceExtractionOutput,
+    ExtractedEvidenceItem,
+    SourceProvenance,
+    StageOutcomeStatus,
+)
 from app.core.llm import (
     BaseLLMProvider,
     LLMAPIError,
     LLMParsingError,
     LLMRateLimitError,
     LLMTimeoutError,
+    LLMUsage,
 )
+from app.modules.execution.ownership import ExecutionOwnershipContext
 from app.modules.extraction.domain.knowledge import ExtractionOutput
 from app.modules.extraction.domain.models import ExtractedKnowledge
 from app.modules.extraction.domain.results import (
@@ -63,13 +73,21 @@ class ExtractionService:
         session: Session,
         llm_provider: BaseLLMProvider,
         model: str | None = None,
+        ownership: ExecutionOwnershipContext | None = None,
     ) -> None:
         self._session = session
         self._llm = llm_provider
         self._model = model or ""
-        self._repository = ExtractionRepository(session)
+        self._ownership = ownership
+        self._repository = ExtractionRepository(session, ownership=ownership)
         self._paper_repository = PaperRepository(session)
-        self._artifact_builder = ExtractionArtifactBuilder(session)
+        self._artifact_builder = ExtractionArtifactBuilder(session, ownership=ownership)
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._ownership = ownership
+        self._repository.set_ownership(ownership)
+        self._artifact_builder.set_ownership(ownership)
 
     async def extract_for_investigation(
         self,
@@ -526,4 +544,84 @@ class ExtractionService:
             investigation_id=investigation_id,
             knowledge_records=results,
             execution_id=execution_id,
+        )
+
+    async def extract_contract(
+        self,
+        request: EvidenceExtractionInput,
+    ) -> EvidenceExtractionOutput:
+        """Execute extraction returning a typed ``EvidenceExtractionOutput`` contract."""
+        batch = await self.extract_for_investigation(
+            investigation_id=request.context.investigation_id,
+            execution_id=request.context.execution_id,
+        )
+        stats = batch.stats or ExtractionStats(
+            total=0,
+            successful=0,
+            failed=0,
+            provider=self._llm.provider_name,
+        )
+        retryable_reasons = {
+            FailureReason.RATE_LIMIT,
+            FailureReason.TIMEOUT,
+            FailureReason.MALFORMED_JSON,
+        }
+        items = [
+            ExtractedEvidenceItem(
+                knowledge_id=k.id,
+                paper_id=k.paper_id,
+                provenance=SourceProvenance(
+                    paper_id=k.paper_id,
+                    provider=stats.provider or "unknown",
+                    title=k.paper_title,
+                ),
+                extraction=ExtractionOutput(
+                    research_questions=list(k.research_questions or []),
+                    key_findings=list(k.key_findings or []),
+                    methodology=k.methodology,
+                    limitations=list(k.limitations or []),
+                    key_contributions=list(k.key_contributions or []),
+                    relevant_techniques=list(k.relevant_techniques or []),
+                    cited_works=list(k.cited_works or []),
+                    future_work=list(k.future_work or []),
+                    summary=k.summary or "",
+                    authors=list(k.authors or []),
+                    institutions=list(k.institutions or []),
+                    datasets_used=list(k.datasets_used or []),
+                    technologies=list(k.technologies or []),
+                ),
+                usage=LLMUsage(
+                    total_tokens=int(k.tokens_used or 0),
+                    model=k.model_used or "",
+                ),
+                confidence=1.0,
+            )
+            for k in batch.knowledge
+        ]
+        errors = [
+            ContractError(
+                code=f.reason.value,
+                message=f"Extraction failed for '{f.title}': {f.detail or f.reason.value}",
+                retryable=f.reason in retryable_reasons,
+                stage="extract",
+                detail=f.detail,
+            )
+            for f in batch.failures
+        ]
+        if stats.total == 0:
+            outcome = StageOutcomeStatus.SKIPPED
+        elif stats.successful > 0 and stats.failed > 0:
+            outcome = StageOutcomeStatus.PARTIAL_SUCCESS
+        elif stats.successful == 0 and stats.failed > 0:
+            outcome = StageOutcomeStatus.FAILED
+        else:
+            outcome = StageOutcomeStatus.SUCCESS
+
+        return EvidenceExtractionOutput(
+            status=outcome,
+            partial_success=outcome == StageOutcomeStatus.PARTIAL_SUCCESS,
+            errors=errors,
+            items=items,
+            failures=list(batch.failures),
+            stats=stats,
         )

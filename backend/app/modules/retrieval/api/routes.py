@@ -75,10 +75,14 @@ async def retrieve_papers(
                     message="A retrieval is already running for this investigation.",
                 )
 
-            # Create execution in PENDING — worker transitions to RUNNING.
+            # Create execution in PENDING — worker claims and transitions to RUNNING.
             created = execution_service.create_execution(
                 investigation_id,
                 CreateExecutionRequest(trigger="manual"),
+                initial_metadata={
+                    "query": body.query,
+                    "paper_limit": body.paper_limit,
+                },
             )
             return created, None
 
@@ -111,14 +115,21 @@ async def retrieve_papers(
         def _mark_enqueue_failed() -> None:
             with session_scope() as db:
                 execution_service = ExecutionService(db)
-                execution_service.update_metadata(
-                    execution.id,
-                    {"error": f"Failed to enqueue retrieval job: {err_type}"},
-                )
-                execution_service.update_execution(
-                    execution.id,
-                    UpdateExecutionRequest(status=ExecutionStatus.FAILED),
-                )
+                try:
+                    execution_service.update_metadata(
+                        execution.id,
+                        {
+                            "failure_reason": "enqueue_failed",
+                            "error": f"Failed to enqueue retrieval job: {err_type}",
+                        },
+                    )
+                    execution_service.update_execution(
+                        execution.id,
+                        UpdateExecutionRequest(status=ExecutionStatus.FAILED),
+                    )
+                except HTTPException:
+                    # Execution may have already reached a terminal state concurrently.
+                    db.rollback()
 
         await asyncio.to_thread(_mark_enqueue_failed)
         raise HTTPException(

@@ -10,6 +10,10 @@ from collections.abc import Sequence
 
 from sqlalchemy.orm import Session
 
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    verify_owned_execution_for_write,
+)
 from app.modules.investigation.timeline.models import (
     InvestigationTimeline,
     TimelineStage,
@@ -26,8 +30,18 @@ from app.modules.investigation.timeline.schemas import (
 class TimelineService:
     """Encapsulates timeline business rules."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
         self._repository = TimelineRepository(session)
+        self._session = session
+        self._ownership = ownership
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._ownership = ownership
 
     def record_event(
         self,
@@ -41,6 +55,7 @@ class TimelineService:
 
         The caller owns the transaction — this method only flushes.
         """
+        verify_owned_execution_for_write(self._session, self._ownership)
         event = InvestigationTimeline(
             investigation_id=investigation_id,
             execution_id=execution_id,

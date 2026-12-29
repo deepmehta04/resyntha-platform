@@ -6,14 +6,27 @@ from collections.abc import Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.modules.execution.ownership import (
+    ExecutionOwnershipContext,
+    verify_owned_execution_for_write,
+)
 from app.modules.extraction.domain.models import ExtractedKnowledge
 
 
 class ExtractionRepository:
     """Data-access layer for ``ExtractedKnowledge`` records."""
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
         self._session = session
+        self._ownership = ownership
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._ownership = ownership
 
     def create(self, knowledge: ExtractedKnowledge) -> ExtractedKnowledge:
         self._session.add(knowledge)
@@ -37,7 +50,12 @@ class ExtractionRepository:
         )
         return self._session.execute(stmt).scalar_one_or_none()
 
-    def upsert(self, knowledge: ExtractedKnowledge) -> ExtractedKnowledge:
+    def upsert(
+        self,
+        knowledge: ExtractedKnowledge,
+        *,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> ExtractedKnowledge:
         """Insert or update extraction knowledge idempotently.
 
         When a row already exists for ``(paper_id, execution_id)`` its
@@ -45,6 +63,7 @@ class ExtractionRepository:
         second row.  This makes the extraction stage safe to re-run after
         a worker retry that reuses the same ``execution_id``.
         """
+        verify_owned_execution_for_write(self._session, ownership or self._ownership)
         existing: ExtractedKnowledge | None = None
         if knowledge.execution_id is not None:
             existing = self.get_by_paper_and_execution(

@@ -24,6 +24,7 @@ from app.modules.analysis.domain.landscape import (
     VenueDistribution,
 )
 from app.modules.analysis.statistics.calculator import StatisticsCalculator
+from app.modules.execution.ownership import ExecutionOwnershipContext
 from app.modules.extraction.domain.models import ExtractedKnowledge
 from app.modules.extraction.repository.repository import ExtractionRepository
 from app.modules.paper.domain.models import Paper
@@ -38,15 +39,23 @@ class AnalysisService:
     Parameters
     ----------
     session:
-        Async SQLAlchemy session.
+        SQLAlchemy session.
     """
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        ownership: ExecutionOwnershipContext | None = None,
+    ) -> None:
         self._session = session
         self._extraction_repo = ExtractionRepository(session)
-        self._artifact_builder = AnalysisArtifactBuilder(session)
+        self._artifact_builder = AnalysisArtifactBuilder(session, ownership=ownership)
         self._clusterer = Clusterer()
         self._calculator = StatisticsCalculator()
+
+    def set_ownership(self, ownership: ExecutionOwnershipContext | None) -> None:
+        """Bind or update the active worker ownership fence."""
+        self._artifact_builder.set_ownership(ownership)
 
     def analyze(
         self,
