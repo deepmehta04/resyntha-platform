@@ -148,6 +148,17 @@ class MetricsService:
             f"{p}_worker_cache_invalidations_total",
             "Total cache invalidations by workers",
         )
+        self.workflow_runs_total = Counter(
+            f"{p}_workflow_runs_total",
+            "Total workflow executions by mode and terminal outcome",
+            labelnames=("workflow_mode", "outcome"),
+        )
+        self.workflow_node_duration_seconds = Histogram(
+            f"{p}_workflow_node_duration_seconds",
+            "Agentic workflow node duration (seconds)",
+            labelnames=("node",),
+            buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120),
+        )
 
         # ── Cache metrics ──────────────────────────────────────────────
         self.cache_hits_total = Counter(

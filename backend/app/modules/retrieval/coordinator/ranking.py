@@ -43,6 +43,8 @@ class RankingEngine:
         return self.rank(papers)
 
     def rank(self, papers: Sequence[Paper]) -> list[Paper]:
+        if not papers:
+            return []
         current_year = date.today().year
         max_citations = self._max_citation_count(papers)
 
@@ -96,4 +98,4 @@ class RankingEngine:
 
     @staticmethod
     def _max_citation_count(papers: Sequence[Paper]) -> int:
-        return max((p.citation_count or 0) for p in papers)
+        return max(((p.citation_count or 0) for p in papers), default=0)
