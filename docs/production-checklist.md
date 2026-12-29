@@ -121,7 +121,7 @@ Review and adjust:
 1. [ ] Drain or stop existing API and worker processes before applying ownership migrations
 2. [ ] Create a database backup or Neon recovery snapshot/branch
 3. [ ] Inspect pre-migration active executions (`SELECT id, investigation_id, status, created_at FROM executions WHERE status IN ('PENDING', 'RUNNING')`)
-4. [ ] Run `alembic upgrade head` explicitly against the target database before starting workers (applies `5f1b6d843b32` and `5f1b6d843b33`; colliding duplicate active executions per investigation are marked `FAILED` with `metadata.migration_note`, and surviving `RUNNING` rows receive a 120s initial lease)
+4. [ ] Run `alembic upgrade head` explicitly against the target database before starting workers (applies `5f1b6d843b32`, `5f1b6d843b33`, and `5f1b6d843b34`; colliding duplicate active executions per investigation are marked `FAILED` with `metadata.migration_note`, and surviving `RUNNING` rows receive a 120s initial lease)
 5. [ ] Start updated API and ARQ worker (`WorkerSettings`) processes with environment variables injected via deployment platform (not `.env` files)
 6. [ ] Allow `recover_stale_executions_job` (runs every minute) or run `recover_stale_executions_with_session` to reconcile legacy `RUNNING` and abandoned `PENDING` rows (`> PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS`, default `120s`)
 7. [ ] Verify post-deployment health (`/api/v1/health`, `/api/v1/live`, `/api/v1/ready`, Redis connectivity, worker startup logs, and `SELECT status, count(*) FROM executions GROUP BY status`)
