@@ -18,7 +18,10 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.v1 import v1_router
 from app.modules.execution.domain.models import Execution, ExecutionStatus
-from app.modules.execution.recovery import ExecutionRecoveryService
+from app.modules.execution.recovery import (
+    ExecutionRecoveryService,
+    RecoveryFailureReason,
+)
 from app.modules.execution.service.service import ExecutionService
 from app.modules.investigation.domain.models import Investigation, InvestigationStatus
 from app.workers.retrieval_job import MAX_RETRIES, retrieval_job
@@ -281,6 +284,7 @@ class TestAPIEnqueueFailuresAndRetryBudget:
             rows = ExecutionService(check_db).list_executions(inv_id)
             assert len(rows) == 1
             assert rows[0].status == ExecutionStatus.FAILED
+            assert rows[0].metadata.get("failure_reason") == "enqueue_failed"
             assert "ConnectionError" in rows[0].metadata.get("error", "")
 
         # 2. Client retries once Redis recovers -> succeeds (202 pending), not blocked
@@ -443,6 +447,142 @@ class TestAPIEnqueueFailuresAndRetryBudget:
             assert final_row is not None
             assert final_row.attempt_number == 4
             assert final_row.status == ExecutionStatus.FAILED
+            assert final_row.metadata.get("failure_reason") == "worker_max_attempts_exhausted"
+
+    def test_running_backlog_does_not_starve_pending_reconciliation(self) -> None:
+        factory = _sqlite_session_factory()
+        now = datetime.now(UTC)
+        running_ids: list[uuid.UUID] = []
+        pending_ids: list[uuid.UUID] = []
+
+        with factory() as db:
+            for i in range(3):
+                _, exe = _seed(
+                    db,
+                    exec_status=ExecutionStatus.RUNNING,
+                    attempt_number=1,
+                    lease_expires_at=now - timedelta(seconds=60 + i),
+                    metadata={"query": f"stale running {i}", "paper_limit": 4},
+                )
+                running_ids.append(exe.id)
+            for i in range(2):
+                _, exe = _seed(
+                    db,
+                    exec_status=ExecutionStatus.PENDING,
+                    metadata={"query": f"stale pending {i}", "paper_limit": 4},
+                )
+                exe.created_at = now - timedelta(seconds=300 + i)
+                pending_ids.append(exe.id)
+            db.commit()
+
+        enqueue_mock = AsyncMock(return_value="job-queued")
+        with factory() as db:
+            report = asyncio.run(
+                ExecutionRecoveryService(db).recover_stale_executions(
+                    limit=2,
+                    pending_limit=2,
+                    pending_timeout_seconds=120.0,
+                    now=now,
+                    enqueue_fn=enqueue_mock,
+                )
+            )
+            assert report.scanned == 4
+            assert report.pending_scanned == 2
+            assert report.pending_requeued == 2
+            assert report.requeued == 4
+
+        dispatched_ids = {uuid.UUID(call.args[0]) for call in enqueue_mock.await_args_list}
+        assert set(pending_ids).issubset(dispatched_ids)
+        assert len(dispatched_ids & set(running_ids)) == 2
+
+    def test_recovery_failure_reasons_distinguishable_and_machine_readable(self) -> None:
+        factory = _sqlite_session_factory()
+        now = datetime.now(UTC)
+
+        with factory() as db:
+            _, run_exhausted = _seed(
+                db,
+                exec_status=ExecutionStatus.RUNNING,
+                attempt_number=4,
+                lease_expires_at=now - timedelta(seconds=10),
+                metadata={"query": "run exhausted", "paper_limit": 5},
+            )
+            _, run_invalid_meta = _seed(
+                db,
+                exec_status=ExecutionStatus.RUNNING,
+                attempt_number=1,
+                lease_expires_at=now - timedelta(seconds=10),
+                metadata={"query": "", "paper_limit": 5},
+            )
+            run_invalid_meta._metadata = {"query": "", "paper_limit": 5}
+
+            _, pend_rec_exhausted = _seed(
+                db,
+                exec_status=ExecutionStatus.PENDING,
+                attempt_number=0,
+                metadata={
+                    "query": "pend rec exhausted",
+                    "paper_limit": 5,
+                    "pending_recovery_attempts": 3,
+                },
+            )
+            pend_rec_exhausted.created_at = now - timedelta(seconds=300)
+
+            _, pend_attempt_exhausted = _seed(
+                db,
+                exec_status=ExecutionStatus.PENDING,
+                attempt_number=4,
+                metadata={"query": "pend worker exhausted", "paper_limit": 5},
+            )
+            pend_attempt_exhausted.created_at = now - timedelta(seconds=300)
+
+            _, pend_invalid_meta = _seed(
+                db,
+                exec_status=ExecutionStatus.PENDING,
+                attempt_number=0,
+                metadata={"query": "bad limit", "paper_limit": "ten"},
+            )
+            pend_invalid_meta.created_at = now - timedelta(seconds=300)
+            db.commit()
+
+            expected_reasons = {
+                run_exhausted.id: RecoveryFailureReason.RUNNING_MAX_ATTEMPTS_EXHAUSTED.value,
+                run_invalid_meta.id: RecoveryFailureReason.RUNNING_INVALID_METADATA.value,
+                pend_rec_exhausted.id: (
+                    RecoveryFailureReason.PENDING_MAX_RECOVERY_ATTEMPTS_EXHAUSTED.value
+                ),
+                pend_attempt_exhausted.id: (
+                    RecoveryFailureReason.PENDING_MAX_ATTEMPTS_EXHAUSTED.value
+                ),
+                pend_invalid_meta.id: RecoveryFailureReason.PENDING_INVALID_METADATA.value,
+            }
+
+        with factory() as db:
+            report = asyncio.run(
+                ExecutionRecoveryService(db).recover_stale_executions(
+                    max_attempts=4,
+                    pending_timeout_seconds=120.0,
+                    max_pending_attempts=3,
+                    now=now,
+                    enqueue_fn=AsyncMock(return_value="unused"),
+                )
+            )
+            assert report.failed_max_attempts == 3
+            assert report.failed_missing_metadata == 2
+            assert report.pending_failed_max_attempts == 2
+            assert report.pending_failed_missing_metadata == 1
+
+        with factory() as db:
+            svc = ExecutionService(db)
+            seen_reasons: set[str] = set()
+            for eid, expected_reason in expected_reasons.items():
+                row = svc.get_execution(eid)
+                assert row is not None
+                assert row.status == ExecutionStatus.FAILED
+                assert row.metadata.get("failure_reason") == expected_reason
+                assert row.metadata.get("error")
+                seen_reasons.add(expected_reason)
+            assert len(seen_reasons) == 5
 
 
 class TestPostgreSQLPendingConcurrencyAndLegacyRecovery:
