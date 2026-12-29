@@ -173,6 +173,8 @@ class Settings(BaseSettings):
     WORKER_LEASE_TTL_SECONDS: float = 120.0
     WORKER_HEARTBEAT_INTERVAL_SECONDS: float = 30.0
     STALE_EXECUTION_RECOVERY_ENABLED: bool = True
+    PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS: float = 120.0
+    PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS: int = 3
 
     # ------------------------------------------------------------------
     # Metrics

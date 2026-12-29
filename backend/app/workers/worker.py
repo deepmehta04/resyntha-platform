@@ -31,6 +31,11 @@ async def recover_stale_executions_job(ctx: dict) -> None:
             reconciled_failed=report.reconciled_failed,
             requeued=report.requeued,
             failed_max_attempts=report.failed_max_attempts,
+            failed_missing_metadata=report.failed_missing_metadata,
+            pending_scanned=report.pending_scanned,
+            pending_requeued=report.pending_requeued,
+            pending_failed_max_attempts=report.pending_failed_max_attempts,
+            pending_failed_missing_metadata=report.pending_failed_missing_metadata,
             errors=report.errors,
         )
     return None
@@ -90,4 +95,4 @@ async def enqueue_retrieval(
         )
         return job.job_id if job else ""
     finally:
-        await pool.close()
+        await pool.aclose()

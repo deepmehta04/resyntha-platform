@@ -261,6 +261,113 @@ class ExecutionRepository:
         )
         return self._session.execute(stmt).scalar_one_or_none() is not None
 
+    def list_stale_pending(
+        self,
+        *,
+        pending_timeout_seconds: float = 120.0,
+        now: datetime | None = None,
+        limit: int = 50,
+        exclude_ids: Sequence[uuid.UUID] | None = None,
+    ) -> Sequence[Execution]:
+        """Return abandoned PENDING executions eligible for reconciliation.
+
+        Matches:
+        - Never-staged PENDING rows older than ``pending_timeout_seconds``
+          (``lease_expires_at IS NULL AND created_at < now - timeout``).
+        - Previously staged PENDING rows whose recovery grace window has
+          expired (``lease_expires_at IS NOT NULL AND lease_expires_at < now``).
+        """
+        current_time = _resolve_now(self._session, now)
+        stale_cutoff = current_time - timedelta(seconds=pending_timeout_seconds)
+        stmt = select(Execution).where(
+            Execution.status == ExecutionStatus.PENDING,
+            or_(
+                (Execution.lease_expires_at.is_not(None))
+                & (Execution.lease_expires_at < current_time),
+                (Execution.lease_expires_at.is_(None)) & (Execution.created_at < stale_cutoff),
+            ),
+        )
+        if exclude_ids:
+            stmt = stmt.where(Execution.id.notin_(list(exclude_ids)))
+        stmt = (
+            stmt.order_by(Execution.created_at.asc()).limit(limit).with_for_update(skip_locked=True)
+        )
+        return self._session.scalars(stmt).all()
+
+    def stage_pending_for_requeue(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        expected_version: int,
+        current_metadata: dict | None,
+        grace_seconds: float = 60.0,
+        now: datetime | None = None,
+    ) -> tuple[int, int] | None:
+        """Record a bounded pending recovery attempt and push back eligibility.
+
+        Keeps status ``PENDING`` so any live worker receiving the job can claim
+        it immediately via ``claim_execution()``, while setting
+        ``lease_expires_at`` to ``now + grace_seconds`` so concurrent sweeps do
+        not repeatedly re-enqueue the same row.  Returns
+        ``(new_ownership_version, new_pending_attempts)`` or ``None``.
+        """
+        current_time = _resolve_now(self._session, now)
+        grace_expiry = current_time + timedelta(seconds=grace_seconds)
+        updated_meta = dict(current_metadata or {})
+        raw_prev = updated_meta.get("pending_recovery_attempts", 0)
+        prev_attempts = (
+            raw_prev if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) else 0
+        )
+        next_attempts = prev_attempts + 1
+        updated_meta["pending_recovery_attempts"] = next_attempts
+        updated_meta["last_pending_recovery_at"] = current_time.isoformat()
+
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == execution_id,
+                Execution.status == ExecutionStatus.PENDING,
+                Execution.ownership_version == expected_version,
+            )
+            .values(
+                ownership_version=Execution.ownership_version + 1,
+                lease_expires_at=grace_expiry,
+                _metadata=updated_meta,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+            .returning(Execution.ownership_version)
+        )
+        new_version = self._session.execute(stmt).scalar_one_or_none()
+        if new_version is None:
+            return None
+        return int(new_version), next_attempts
+
+    def expire_pending_requeue_grace(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        expected_version: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Expire a PENDING recovery grace window immediately after Redis failure."""
+        current_time = _resolve_now(self._session, now)
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == execution_id,
+                Execution.status == ExecutionStatus.PENDING,
+                Execution.ownership_version == expected_version,
+            )
+            .values(
+                lease_expires_at=current_time - timedelta(seconds=1),
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+            .returning(Execution.id)
+        )
+        return self._session.execute(stmt).scalar_one_or_none() is not None
+
 
 class ExecutionStageRepository:
     """Persistence gateway for ``ExecutionStage`` aggregates."""

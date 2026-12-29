@@ -125,6 +125,10 @@ def validate_settings(settings: Settings) -> None:
         errors.append(
             "WORKER_HEARTBEAT_INTERVAL_SECONDS must be less than WORKER_LEASE_TTL_SECONDS"
         )
+    if settings.PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS <= 0:
+        errors.append("PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS must be greater than 0")
+    if settings.PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS <= 0:
+        errors.append("PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS must be greater than 0")
 
     # --- Request size limits ---
     if settings.MAX_REQUEST_SIZE <= 0:

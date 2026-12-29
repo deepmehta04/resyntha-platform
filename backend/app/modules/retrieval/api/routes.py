@@ -115,14 +115,18 @@ async def retrieve_papers(
         def _mark_enqueue_failed() -> None:
             with session_scope() as db:
                 execution_service = ExecutionService(db)
-                execution_service.update_metadata(
-                    execution.id,
-                    {"error": f"Failed to enqueue retrieval job: {err_type}"},
-                )
-                execution_service.update_execution(
-                    execution.id,
-                    UpdateExecutionRequest(status=ExecutionStatus.FAILED),
-                )
+                try:
+                    execution_service.update_metadata(
+                        execution.id,
+                        {"error": f"Failed to enqueue retrieval job: {err_type}"},
+                    )
+                    execution_service.update_execution(
+                        execution.id,
+                        UpdateExecutionRequest(status=ExecutionStatus.FAILED),
+                    )
+                except HTTPException:
+                    # Execution may have already reached a terminal state concurrently.
+                    db.rollback()
 
         await asyncio.to_thread(_mark_enqueue_failed)
         raise HTTPException(
