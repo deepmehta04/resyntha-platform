@@ -29,6 +29,7 @@ from app.modules.execution.exceptions import (
 )
 from app.modules.execution.ownership import ExecutionOwnershipContext
 from app.modules.execution.recovery import ExecutionRecoveryService
+from app.modules.execution.repository.repository import ExecutionRepository
 from app.modules.execution.schemas.request import UpdateExecutionRequest
 from app.modules.execution.service.service import ExecutionService, ExecutionStageService
 from app.modules.extraction.domain.models import ExtractedKnowledge
@@ -271,6 +272,92 @@ class TestRecoveryFaultInjectionAndRetries:
         assert asyncio.run(_run()) is True
         assert attempts >= 2
         assert renewed_calls >= 1
+
+    def test_retrieval_job_deferred_retry_blocks_early_duplicate_claim(self, monkeypatch) -> None:
+        from arq import Retry
+
+        factory = _sqlite_session_factory()
+        with factory() as setup_db:
+            inv, execution = _seed(
+                setup_db,
+                exec_status=ExecutionStatus.PENDING,
+                metadata={"query": "deferred arq retry", "paper_limit": 5},
+            )
+            inv_id = inv.id
+            exec_id = execution.id
+
+        @contextmanager
+        def _fake_session_scope():
+            db = factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        monkeypatch.setattr("app.workers.retrieval_job.SessionLocal", factory)
+        monkeypatch.setattr("app.workers.retrieval_job.session_scope", _fake_session_scope)
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create",
+            lambda *_args, **_kwargs: object(),
+        )
+
+        class _FailPipeline:
+            async def run(self, context, **_kwargs):
+                raise RuntimeError("transient error triggering deferred retry")
+
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.registry.get_pipeline",
+            lambda *_args, **_kwargs: _FailPipeline(),
+        )
+
+        before = datetime.now(UTC)
+        with pytest.raises(Retry):
+            asyncio.run(
+                retrieval_job(
+                    {"job_try": 1, "job_id": "job-1"},
+                    exec_id,
+                    inv_id,
+                    "deferred arq retry",
+                    5,
+                )
+            )
+        after = datetime.now(UTC)
+
+        with factory() as check_db:
+            row = ExecutionService(check_db).get_execution(exec_id)
+            assert row is not None
+            assert row.status == ExecutionStatus.RUNNING
+            assert row.owner_token is None
+            assert row.attempt_number == 1
+            assert row.retry_after is not None
+            retry_after_utc = (
+                row.retry_after
+                if row.retry_after.tzinfo is not None
+                else row.retry_after.replace(tzinfo=UTC)
+            )
+            # For job_try=1, delay is 2**(0)*5 = 5s
+            assert before + timedelta(seconds=4.5) <= retry_after_utc
+            assert retry_after_utc <= after + timedelta(seconds=5.5)
+
+            # Early duplicate delivery before retry_after must NOT claim
+            early = ExecutionService(check_db).claim_execution(
+                exec_id,
+                owner_token="early-dup-worker",
+                lease_ttl_seconds=60.0,
+                now=before + timedelta(seconds=2.0),
+            )
+            assert early is None
+
+            # Delivery at/after retry_after succeeds
+            ready = ExecutionService(check_db).claim_execution(
+                exec_id,
+                owner_token="scheduled-retry-worker",
+                lease_ttl_seconds=60.0,
+                now=after + timedelta(seconds=5.5),
+            )
+            assert ready is not None
+            assert ready.attempt_number == 2
+            assert ready.ownership_version == row.ownership_version + 1
 
 
 class TestPostgreSQLAuditFailureModes:
@@ -668,3 +755,116 @@ class TestPostgreSQLAuditFailureModes:
 
         with pg_factory() as late_hb_db:
             assert ExecutionService(late_hb_db).renew_lease(claim, lease_ttl_seconds=60.0) is None
+
+    def test_deferred_retry_claim_timing_and_concurrency_on_postgres(self, pg_factory) -> None:
+        """Real PostgreSQL proof for deferred retry eligibility vs recovery grace separation."""
+        with pg_factory() as setup_db:
+            _, execution = _seed(
+                setup_db,
+                exec_status=ExecutionStatus.PENDING,
+                metadata={"query": "pg deferred retry timing", "paper_limit": 5},
+            )
+            exec_id = execution.id
+
+            # 1. Worker A claims execution.
+            claim_a = ExecutionService(setup_db).claim_execution(
+                exec_id,
+                owner_token="worker-a",
+                lease_ttl_seconds=120.0,
+            )
+            assert claim_a is not None
+            assert claim_a.attempt_number == 1
+
+            # 2. Worker A stages a deferred retry (2s retry backoff, 122s recovery grace).
+            staged_version = ExecutionRepository(setup_db).stage_for_requeue(
+                exec_id,
+                expected_version=claim_a.ownership_version,
+                grace_seconds=122.0,
+                retry_delay_seconds=2.0,
+            )
+            setup_db.commit()
+            assert staged_version == claim_a.ownership_version + 1
+
+        # 3. Duplicate delivery attempts immediate claim before retry_after -> MUST fail.
+        with pg_factory() as dup_db:
+            early_claim = ExecutionService(dup_db).claim_execution(
+                exec_id,
+                owner_token="early-duplicate-worker",
+                lease_ttl_seconds=120.0,
+            )
+            assert early_claim is None
+            early_row = ExecutionService(dup_db).get_execution(exec_id)
+            assert early_row is not None
+            assert early_row.status == ExecutionStatus.RUNNING
+            assert early_row.owner_token is None
+            assert early_row.ownership_version == staged_version
+            assert early_row.attempt_number == 1
+            assert early_row.retry_after is not None
+
+        # 4. Stale recovery sweep while waiting for backoff -> MUST NOT prematurely reclaim.
+        early_enqueues: list[str] = []
+
+        async def _capture_early_enqueue(eid: str, *_args) -> str:
+            early_enqueues.append(eid)
+            return f"unexpected-{eid}"
+
+        with pg_factory() as rec_db:
+            asyncio.run(
+                ExecutionRecoveryService(rec_db).recover_stale_executions(
+                    enqueue_fn=_capture_early_enqueue,
+                )
+            )
+            assert str(exec_id) not in early_enqueues
+            post_sweep_row = ExecutionService(rec_db).get_execution(exec_id)
+            assert post_sweep_row is not None
+            assert post_sweep_row.ownership_version == staged_version
+
+        # 5. Advance past intended 2s retry time (still well inside 122s recovery grace).
+        time.sleep(2.15)
+
+        # Still inside recovery grace -> stale recovery must not steal it before claim.
+        with pg_factory() as rec_db2:
+            asyncio.run(
+                ExecutionRecoveryService(rec_db2).recover_stale_executions(
+                    enqueue_fn=_capture_early_enqueue,
+                )
+            )
+            assert str(exec_id) not in early_enqueues
+
+        # 6. Concurrent eligible claims race at retry time -> strictly ONE owner wins.
+        barrier = threading.Barrier(2)
+        concurrent_claims: list[ExecutionOwnershipContext | None] = []
+        lock = threading.Lock()
+
+        def _claim_worker(idx: int) -> None:
+            with pg_factory() as worker_db:
+                barrier.wait(timeout=10)
+                claimed = ExecutionService(worker_db).claim_execution(
+                    exec_id,
+                    owner_token=f"concurrent-retry-worker-{idx}",
+                    lease_ttl_seconds=120.0,
+                )
+                with lock:
+                    concurrent_claims.append(claimed)
+
+        t1 = threading.Thread(target=_claim_worker, args=(1,))
+        t2 = threading.Thread(target=_claim_worker, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        winners = [c for c in concurrent_claims if c is not None]
+        losers = [c for c in concurrent_claims if c is None]
+        assert len(winners) == 1
+        assert len(losers) == 1
+        winner = winners[0]
+        assert winner.ownership_version == staged_version + 1
+        assert winner.attempt_number == 2
+
+        with pg_factory() as verify_db:
+            final_row = ExecutionService(verify_db).get_execution(exec_id)
+            assert final_row is not None
+            assert final_row.status == ExecutionStatus.RUNNING
+            assert final_row.owner_token == winner.owner_token
+            assert final_row.retry_after is None

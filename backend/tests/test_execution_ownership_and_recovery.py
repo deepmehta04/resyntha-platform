@@ -652,16 +652,28 @@ class TestStaleExecutionRecovery:
             )
 
         with factory() as verify_db:
-            # Retry path cleared owner_token and bumped version so next ARQ attempt can reclaim immediately
+            # Retry path cleared owner_token, bumped version, and set retry_after backoff
             row = ExecutionService(verify_db).get_execution(exec_id)
             assert row is not None
             assert row.status == ExecutionStatus.RUNNING
             assert row.owner_token is None
             assert row.ownership_version == 2
+            assert row.retry_after is not None
+
+            # Early duplicate delivery before the 5s deferred retry window cannot steal ownership
+            early = ExecutionService(verify_db).claim_execution(
+                exec_id,
+                owner_token="worker-early-dup",
+                lease_ttl_seconds=120.0,
+            )
+            assert early is None
+
+            # Once the 5s deferred retry window elapses, the scheduled retry can claim cleanly
             reclaimed = ExecutionService(verify_db).claim_execution(
                 exec_id,
                 owner_token="worker-attempt-2",
                 lease_ttl_seconds=120.0,
+                now=datetime.now(UTC) + timedelta(seconds=6),
             )
             assert reclaimed is not None
             assert reclaimed.ownership_version == 3
