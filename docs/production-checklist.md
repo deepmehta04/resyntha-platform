@@ -114,14 +114,18 @@ Review and adjust:
 
 ---
 
-## Deployment
+## Deployment & Execution Migration Rollout (`5f1b6d843b33`)
 
-- [ ] Database migrations run as part of deployment (before app starts)
-- [ ] Environment variables injected via deployment platform (not `.env` files)
-- [ ] Health checks configured in load balancer / orchestrator
-- [ ] Graceful shutdown configured (SIGTERM handling)
-- [ ] Logs shipped to centralized logging system
-- [ ] Metrics scraped by monitoring system
+> Legacy pre-Phase-2A workers do **not** enforce `owner_token`, `ownership_version`, or lease fencing. Do not run mixed old/new workers concurrently against the migrated ownership schema.
+
+1. [ ] Drain or stop existing API and worker processes before applying ownership migrations
+2. [ ] Create a database backup or Neon recovery snapshot/branch
+3. [ ] Inspect pre-migration active executions (`SELECT id, investigation_id, status, created_at FROM executions WHERE status IN ('PENDING', 'RUNNING')`)
+4. [ ] Run `alembic upgrade head` (applies `5f1b6d843b32` and `5f1b6d843b33`; colliding duplicate active executions per investigation are marked `FAILED` with `metadata.migration_note`, and surviving `RUNNING` rows receive a 120s initial lease)
+5. [ ] Start updated API and ARQ worker (`WorkerSettings`) processes with environment variables injected via deployment platform (not `.env` files)
+6. [ ] Allow `recover_stale_executions_job` (runs every minute) or run `recover_stale_executions_with_session` to reconcile legacy `RUNNING` and abandoned `PENDING` rows (`> PENDING_EXECUTION_RECOVERY_TIMEOUT_SECONDS`, default `120s`)
+7. [ ] Verify post-deployment health (`/health`, Redis connectivity, worker startup logs, and `SELECT status, count(*) FROM executions GROUP BY status`)
+8. [ ] Confirm graceful shutdown (`SIGTERM`), log shipping, and metrics scraping
 
 ---
 
