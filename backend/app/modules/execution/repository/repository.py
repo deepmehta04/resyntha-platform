@@ -90,10 +90,18 @@ class ExecutionRepository:
             .where(
                 Execution.id == execution_id,
                 or_(
-                    Execution.status == ExecutionStatus.PENDING,
+                    (Execution.status == ExecutionStatus.PENDING)
+                    & or_(
+                        Execution.retry_after.is_(None),
+                        Execution.retry_after <= current_time,
+                    ),
                     (Execution.status == ExecutionStatus.RUNNING)
                     & or_(
-                        Execution.owner_token.is_(None),
+                        (Execution.owner_token.is_(None))
+                        & or_(
+                            Execution.retry_after.is_(None),
+                            Execution.retry_after <= current_time,
+                        ),
                         Execution.lease_expires_at.is_(None),
                         Execution.lease_expires_at < current_time,
                     ),
@@ -105,6 +113,7 @@ class ExecutionRepository:
                 owner_token=owner_token,
                 lease_expires_at=expires_at,
                 heartbeat_at=current_time,
+                retry_after=None,
                 ownership_version=Execution.ownership_version + 1,
                 attempt_number=Execution.attempt_number + 1,
                 updated_at=current_time,
@@ -199,18 +208,26 @@ class ExecutionRepository:
         *,
         expected_version: int,
         grace_seconds: float = 30.0,
+        retry_delay_seconds: float = 0.0,
         now: datetime | None = None,
     ) -> int | None:
         """Invalidate the stalled owner fence and mark execution reclaimable.
 
         Clears ``owner_token`` (fencing out any stalled worker immediately),
-        increments ``ownership_version``, and pushes ``lease_expires_at`` out
-        by a short recovery grace window so concurrent cron sweeps do not
-        double-enqueue to Redis while the new worker picks up the job.
-        Returns the new ``ownership_version`` when staged, or ``None``.
+        increments ``ownership_version``, sets optional ``retry_after`` when
+        deferring an ARQ retry so early duplicate deliveries cannot bypass
+        exponential backoff, and pushes ``lease_expires_at`` out by
+        ``grace_seconds`` so recovery sweeps do not double-enqueue while the
+        retry waits.  Returns the new ``ownership_version`` when staged, or
+        ``None``.
         """
         current_time = _resolve_now(self._session, now)
         grace_expiry = current_time + timedelta(seconds=grace_seconds)
+        retry_after = (
+            current_time + timedelta(seconds=retry_delay_seconds)
+            if retry_delay_seconds > 0
+            else None
+        )
         stmt = (
             update(Execution)
             .where(
@@ -222,6 +239,7 @@ class ExecutionRepository:
                 owner_token=None,
                 ownership_version=Execution.ownership_version + 1,
                 lease_expires_at=grace_expiry,
+                retry_after=retry_after,
                 updated_at=current_time,
             )
             .execution_options(synchronize_session=False)
@@ -254,6 +272,7 @@ class ExecutionRepository:
             )
             .values(
                 lease_expires_at=current_time - timedelta(seconds=1),
+                retry_after=None,
                 updated_at=current_time,
             )
             .execution_options(synchronize_session=False)

@@ -137,6 +137,7 @@ def _finalize_execution(
     execution.status = status
     execution.completed_at = now
     execution.lease_expires_at = None
+    execution.retry_after = None
     if execution.started_at is None:
         execution.started_at = now
     if extra_metadata:
@@ -226,6 +227,7 @@ def _reconcile_cancelled_execution(
     if execution.completed_at is None:
         execution.completed_at = now
     execution.lease_expires_at = None
+    execution.retry_after = None
 
     stage_rows = list(
         session.scalars(select(ExecutionStage).where(ExecutionStage.execution_id == execution_id))
@@ -810,6 +812,7 @@ async def retrieval_job(
                     execution_id,
                     expected_version=ownership.ownership_version,
                     grace_seconds=delay + settings.WORKER_LEASE_TTL_SECONDS,
+                    retry_delay_seconds=delay,
                 )
                 if staged:
                     session.commit()

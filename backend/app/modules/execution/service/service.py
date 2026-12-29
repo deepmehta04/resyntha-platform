@@ -209,6 +209,7 @@ class ExecutionService:
             if request.status in _TERMINAL_STATUSES:
                 execution.completed_at = datetime.now(UTC)
                 execution.lease_expires_at = None
+                execution.retry_after = None
 
         updated = self._repository.update(execution)
         self._session.commit()

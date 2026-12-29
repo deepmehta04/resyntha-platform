@@ -23,6 +23,7 @@ class ExecutionResponse(BaseModel):
     owner_token: str | None = None
     lease_expires_at: datetime | None = None
     heartbeat_at: datetime | None = None
+    retry_after: datetime | None = None
     ownership_version: int = 0
     attempt_number: int = 0
     created_at: datetime

@@ -106,6 +106,10 @@ class Execution(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    retry_after: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     ownership_version: Mapped[int] = mapped_column(
         Integer,
         default=0,
