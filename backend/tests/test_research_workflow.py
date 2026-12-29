@@ -41,6 +41,7 @@ from app.modules.research.agents import (
     EvidenceSufficiencyAgent,
     QueryRefinementAgent,
     ResearchPlanningAgent,
+    ResearchSynthesisAgent,
     StructuredLLMRunner,
 )
 from app.modules.research.validation.citation_verifier import CitationVerifier
@@ -55,6 +56,9 @@ from app.modules.research.workflow import (
     route_after_sufficiency,
 )
 from app.modules.retrieval.service.service import RetrievalService
+from app.modules.validation.domain.validated_paper import ValidatedPaper, ValidationStatus
+from app.modules.validation.schemas.response import ValidationResultResponse, ValidationSummary
+from app.modules.validation.service.service import ValidationService
 from app.workers.retrieval_job import retrieval_job
 from tests.test_execution_ownership_and_recovery import _seed, _sqlite_session_factory
 
@@ -1230,13 +1234,47 @@ class TestExecutionOutcomeAPISemantics:
         with factory() as db:
             inv, _ = _seed(db, exec_status=ExecutionStatus.COMPLETED)
             inv_id = inv.id
-            cases = [
+            cases: list[
+                tuple[
+                    ExecutionStatus,
+                    datetime | None,
+                    dict[str, Any],
+                    ExecutionOutcome,
+                    str | None,
+                    str,
+                ]
+            ] = [
+                (
+                    ExecutionStatus.PENDING,
+                    None,
+                    {"workflow_mode": "agentic"},
+                    ExecutionOutcome.PENDING,
+                    None,
+                    "agentic",
+                ),
+                (
+                    ExecutionStatus.RUNNING,
+                    None,
+                    {"workflow_mode": "agentic"},
+                    ExecutionOutcome.RUNNING,
+                    None,
+                    "agentic",
+                ),
+                (
+                    ExecutionStatus.RUNNING,
+                    now + timedelta(seconds=15),
+                    {"workflow_mode": "agentic"},
+                    ExecutionOutcome.RETRY_SCHEDULED,
+                    None,
+                    "agentic",
+                ),
                 (
                     ExecutionStatus.COMPLETED,
                     None,
                     {"workflow_mode": "agentic", "terminal_outcome": "succeeded"},
                     ExecutionOutcome.SUCCEEDED,
                     None,
+                    "agentic",
                 ),
                 (
                     ExecutionStatus.COMPLETED,
@@ -1248,6 +1286,7 @@ class TestExecutionOutcomeAPISemantics:
                     },
                     ExecutionOutcome.INSUFFICIENT_EVIDENCE,
                     None,
+                    "agentic",
                 ),
                 (
                     ExecutionStatus.FAILED,
@@ -1259,6 +1298,7 @@ class TestExecutionOutcomeAPISemantics:
                     },
                     ExecutionOutcome.CITATION_VALIDATION_FAILED,
                     "citation_validation_failed",
+                    "agentic",
                 ),
                 (
                     ExecutionStatus.FAILED,
@@ -1270,13 +1310,7 @@ class TestExecutionOutcomeAPISemantics:
                     },
                     ExecutionOutcome.STRUCTURED_OUTPUT_FAILED,
                     "invalid_structured_output",
-                ),
-                (
-                    ExecutionStatus.RUNNING,
-                    now + timedelta(seconds=15),
-                    {"workflow_mode": "agentic"},
-                    ExecutionOutcome.RETRY_SCHEDULED,
-                    None,
+                    "agentic",
                 ),
                 (
                     ExecutionStatus.FAILED,
@@ -1284,6 +1318,15 @@ class TestExecutionOutcomeAPISemantics:
                     {"workflow_mode": "agentic", "failure_reason": "worker_max_attempts_exhausted"},
                     ExecutionOutcome.RETRY_EXHAUSTED,
                     "worker_max_attempts_exhausted",
+                    "agentic",
+                ),
+                (
+                    ExecutionStatus.FAILED,
+                    None,
+                    {"workflow_mode": "agentic", "failure_reason": "enqueue_failed"},
+                    ExecutionOutcome.FAILED,
+                    "enqueue_failed",
+                    "agentic",
                 ),
                 (
                     ExecutionStatus.CANCELLED,
@@ -1291,21 +1334,73 @@ class TestExecutionOutcomeAPISemantics:
                     {"workflow_mode": "agentic"},
                     ExecutionOutcome.CANCELLED,
                     None,
+                    "agentic",
+                ),
+                # Legacy executions without agentic metadata
+                (
+                    ExecutionStatus.PENDING,
+                    None,
+                    {},
+                    ExecutionOutcome.PENDING,
+                    None,
+                    "legacy",
+                ),
+                (
+                    ExecutionStatus.COMPLETED,
+                    None,
+                    {"retrieval_metrics": {"papers_unique": 4}},
+                    ExecutionOutcome.SUCCEEDED,
+                    None,
+                    "legacy",
+                ),
+                (
+                    ExecutionStatus.FAILED,
+                    None,
+                    {},
+                    ExecutionOutcome.FAILED,
+                    None,
+                    "legacy",
+                ),
+                # Contradictory metadata cannot override authoritative lifecycle status
+                (
+                    ExecutionStatus.COMPLETED,
+                    now + timedelta(seconds=30),
+                    {"workflow_mode": "agentic", "failure_reason": "stale_error"},
+                    ExecutionOutcome.SUCCEEDED,
+                    None,
+                    "agentic",
+                ),
+                (
+                    ExecutionStatus.FAILED,
+                    now + timedelta(seconds=30),
+                    {"workflow_mode": "agentic", "insufficient_evidence": True},
+                    ExecutionOutcome.FAILED,
+                    None,
+                    "agentic",
                 ),
             ]
-            created_ids: list[tuple[uuid.UUID, ExecutionStatus, ExecutionOutcome, str | None]] = []
-            for idx, (st, r_after, meta, exp_out, exp_reason) in enumerate(cases):
-                e = Execution(
-                    id=uuid.uuid4(),
-                    investigation_id=inv_id,
-                    status=st,
-                    trigger="manual",
-                    retry_after=r_after,
-                    _metadata=meta,
-                )
-                db.add(e)
+            created_ids: list[
+                tuple[uuid.UUID, uuid.UUID, ExecutionStatus, ExecutionOutcome, str | None, str]
+            ] = []
+            for st, r_after, meta, exp_out, exp_reason, exp_mode in cases:
+                if st in (ExecutionStatus.PENDING, ExecutionStatus.RUNNING):
+                    active_inv, e = _seed(db, exec_status=st)
+                    e.retry_after = r_after
+                    e._metadata = meta
+                    row_inv_id = active_inv.id
+                else:
+                    e = Execution(
+                        id=uuid.uuid4(),
+                        investigation_id=inv_id,
+                        status=st,
+                        trigger="manual",
+                        retry_after=r_after,
+                        _metadata=meta,
+                    )
+                    db.add(e)
+                    row_inv_id = inv_id
                 db.flush()
-                created_ids.append((e.id, st, exp_out, exp_reason))
+                created_ids.append((row_inv_id, e.id, st, exp_out, exp_reason, exp_mode))
             db.commit()
 
         app = FastAPI()
@@ -1321,19 +1416,179 @@ class TestExecutionOutcomeAPISemantics:
         app.dependency_overrides[get_db] = _override_db
         client = TestClient(app)
 
-        list_resp = client.get(f"/api/v1/investigations/{inv_id}/executions")
-        assert list_resp.status_code == 200
-        by_id = {item["id"]: item for item in list_resp.json()}
+        list_cache: dict[str, dict[str, dict[str, Any]]] = {}
+        for row_inv_id, eid, exp_status, exp_out, exp_reason, exp_mode in created_ids:
+            inv_key = str(row_inv_id)
+            if inv_key not in list_cache:
+                list_resp = client.get(f"/api/v1/investigations/{row_inv_id}/executions")
+                assert list_resp.status_code == 200
+                list_cache[inv_key] = {item["id"]: item for item in list_resp.json()}
 
-        for eid, exp_status, exp_out, exp_reason in created_ids:
             detail_resp = client.get(f"/api/v1/executions/{eid}")
             assert detail_resp.status_code == 200
             data = detail_resp.json()
             assert data["status"] == exp_status.value
             assert data["outcome"] == exp_out.value
             assert data["failure_reason"] == exp_reason
-            assert data["workflow_mode"] == "agentic"
-            assert by_id[str(eid)]["outcome"] == exp_out.value
+            assert data["workflow_mode"] == exp_mode
+
+            listed = list_cache[inv_key][str(eid)]
+            assert listed["outcome"] == exp_out.value
+            assert listed["failure_reason"] == exp_reason
+            assert listed["workflow_mode"] == exp_mode
+
+
+class TestValidationResultCorrespondence:
+    def test_validation_service_preserves_cardinality_and_order_invariant(self) -> None:
+        papers = [
+            _paper("First Valid Paper", "corr-1"),
+            Paper(
+                title="",
+                abstract="Invalid empty title paper.",
+                doi="bad-doi",
+                url="bad-url",
+                year=2099,
+                source="arxiv",
+                score=0.2,
+            ),
+            _paper("Third Warning Paper", "corr-3"),
+        ]
+        result = ValidationService().validate_papers(papers)
+        assert len(result.validated_papers) == len(papers)
+        assert [vp["paper"]["title"] for vp in result.validated_papers] == [p.title for p in papers]
+        assert result.validated_papers[0]["validation_status"] in ("valid", "warning")
+        assert result.validated_papers[1]["validation_status"] == "invalid"
+
+    def test_discover_literature_handles_reordered_and_filtered_validation_results(self) -> None:
+        from app.modules.research.workflow.graph import build_research_workflow_graph
+        from app.modules.research.workflow.nodes import AgenticWorkflowDependencies
+
+        factory = _sqlite_session_factory()
+        scope_fn = _session_scope_for(factory)
+
+        paper_a = _paper("Ordered Valid Paper A", "reord-a", score=0.95)
+        paper_b = _paper("Ordered Invalid Paper B", "reord-b", score=0.4)
+
+        class _ReorderingValidationService(ValidationService):
+            def validate_papers(self, papers: list[Paper]) -> ValidationResultResponse:
+                assert len(papers) == 2
+                # Deliberately reverse order: [Paper B (invalid), Paper A (valid)]
+                reordered = [
+                    ValidatedPaper(
+                        paper=papers[1].model_dump(),
+                        validation_status=ValidationStatus.INVALID,
+                        validation_messages=["marked invalid out of order"],
+                        validation_score=0,
+                        validation_timestamp=datetime.now(UTC).isoformat(),
+                    ).model_dump(),
+                    ValidatedPaper(
+                        paper=papers[0].model_dump(),
+                        validation_status=ValidationStatus.VALID,
+                        validation_messages=[],
+                        validation_score=100,
+                        validation_timestamp=datetime.now(UTC).isoformat(),
+                    ).model_dump(),
+                ]
+                return ValidationResultResponse(
+                    summary=ValidationSummary(
+                        total_papers=2,
+                        valid=1,
+                        warning=0,
+                        invalid=1,
+                        duplicates=0,
+                        average_score=50.0,
+                        timestamp=datetime.now(UTC).isoformat(),
+                    ),
+                    validated_papers=reordered,
+                )
+
+        class _FilteringValidationService(ValidationService):
+            def validate_papers(self, papers: list[Paper]) -> ValidationResultResponse:
+                # Deliberately filter out Paper B completely (cardinality 1 < 2)
+                kept = [
+                    ValidatedPaper(
+                        paper=papers[0].model_dump(),
+                        validation_status=ValidationStatus.VALID,
+                        validation_messages=[],
+                        validation_score=100,
+                        validation_timestamp=datetime.now(UTC).isoformat(),
+                    ).model_dump()
+                ]
+                return ValidationResultResponse(
+                    summary=ValidationSummary(
+                        total_papers=2,
+                        valid=1,
+                        warning=0,
+                        invalid=1,
+                        duplicates=0,
+                        average_score=50.0,
+                        timestamp=datetime.now(UTC).isoformat(),
+                    ),
+                    validated_papers=kept,
+                )
+
+        for svc_cls, label in (
+            (_ReorderingValidationService, "reordered"),
+            (_FilteringValidationService, "filtered"),
+        ):
+            with factory() as setup_db:
+                inv, exe = _seed(setup_db, exec_status=ExecutionStatus.PENDING)
+                inv_id, exe_id = inv.id, exe.id
+                own = ExecutionService(setup_db).claim_execution(
+                    exe_id, owner_token=f"corr-{label}", lease_ttl_seconds=60.0
+                )
+                assert own is not None
+
+            class _InspectSynthLLM(_ScriptedLLMProvider):
+                async def generate_structured(
+                    self, system_prompt, user_prompt, response_model, **kw
+                ):
+                    if response_model.__name__ == "_RawSynthesisPayload":
+                        import re
+
+                        ids = re.findall(r'"paper_id":\s*"([0-9a-f-]{36})"', user_prompt)
+                        assert len(ids) == 1
+                        self._queue.appendleft(_synthesis_payload_for_first_paper(ids))
+                    return await super().generate_structured(
+                        system_prompt, user_prompt, response_model, **kw
+                    )
+
+            runner = StructuredLLMRunner(
+                _InspectSynthLLM(
+                    [
+                        _plan_payload("correspondence query"),
+                        _suff_payload("sufficient"),
+                    ]
+                ),
+                max_retries=1,
+            )
+            deps = AgenticWorkflowDependencies(
+                planning_agent=ResearchPlanningAgent(runner),
+                sufficiency_agent=EvidenceSufficiencyAgent(runner),
+                refinement_agent=QueryRefinementAgent(runner),
+                synthesis_agent=ResearchSynthesisAgent(runner),
+                citation_verifier=CitationVerifier(),
+                retrieval_service=RetrievalService(
+                    providers=[_FakeRetrievalProvider({"correspondence query": [paper_a, paper_b]})]
+                ),
+                validation_service=svc_cls(),
+                session_factory=scope_fn,
+                ownership=own,
+            )
+            graph = build_research_workflow_graph(deps)
+            init_state = build_initial_state(
+                investigation_id=inv_id,
+                execution_id=exe_id,
+                research_question=f"Correspondence check ({label})",
+                ownership_version=own.ownership_version,
+                owner_token=own.owner_token,
+            )
+            final_state = asyncio.run(graph.ainvoke(init_state))
+            refs = final_state["evidence_refs"]
+            assert [r["title"] for r in refs] == [paper_a.title, paper_b.title]
+            assert [r["validation_status"] for r in refs] == ["valid", "invalid"]
+            assert final_state["sufficiency"]["usable_paper_count"] == 1
+            assert final_state["terminal_outcome"] == WorkflowTerminalOutcome.SUCCEEDED.value
 
 
 class TestPostgreSQLAgenticOwnershipAndCancellation:

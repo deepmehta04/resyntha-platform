@@ -133,6 +133,50 @@ def _dedup_paper_key(paper: Paper) -> str:
     return f"title:{' '.join(paper.title.strip().lower().split())}"
 
 
+def _match_validation_entry(
+    paper: Paper,
+    paper_id: uuid.UUID,
+    validated_entries: list[dict[str, Any]],
+    used_indices: set[int],
+) -> dict[str, Any] | None:
+    """Match a validation entry to ``(paper, paper_id)`` without assuming ordering.
+
+    Checks stable ``paper_id`` / ``id`` first (if present on validated paper dicts),
+    then DOI, then URL, then normalized title, consuming each entry at most once.
+    Returns ``None`` if the validation service filtered out or omitted the paper.
+    """
+    pid_str = str(paper_id)
+    target_doi = paper.doi.strip().lower() if paper.doi and paper.doi.strip() else None
+    target_url = paper.url.strip() if paper.url and paper.url.strip() else None
+    target_title = " ".join(paper.title.strip().lower().split()) if paper.title else ""
+
+    for matcher in (
+        lambda p_dict: (p_dict.get("paper_id") or p_dict.get("id")) == pid_str,
+        lambda p_dict: bool(
+            target_doi
+            and isinstance(p_dict.get("doi"), str)
+            and p_dict["doi"].strip().lower() == target_doi
+        ),
+        lambda p_dict: bool(
+            target_url
+            and isinstance(p_dict.get("url"), str)
+            and p_dict["url"].strip() == target_url
+        ),
+        lambda p_dict: bool(
+            isinstance(p_dict.get("title"), str)
+            and " ".join(p_dict["title"].strip().lower().split()) == target_title
+        ),
+    ):
+        for idx, entry in enumerate(validated_entries):
+            if idx in used_indices:
+                continue
+            p_dict = entry.get("paper") or {}
+            if isinstance(p_dict, dict) and matcher(p_dict):
+                used_indices.add(idx)
+                return entry
+    return None
+
+
 def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     """Create typed async node callables closing over ``deps``."""
 
@@ -258,12 +302,19 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
                 dtos = [PaperDTO.model_validate(p.model_dump()) for p in collected_papers]
                 persisted_ids = paper_service.persist_retrieved_papers(ctx.investigation_id, dtos)
 
-            for paper, pid, val_entry in zip(
-                collected_papers, persisted_ids, val_result.validated_papers, strict=True
-            ):
+            used_val_indices: set[int] = set()
+            val_entries = list(val_result.validated_papers)
+            for paper, pid in zip(collected_papers, persisted_ids, strict=True):
                 pid_str = str(pid)
                 if pid_str not in existing_paper_ids:
                     existing_paper_ids.append(pid_str)
+                val_entry = _match_validation_entry(paper, pid, val_entries, used_val_indices)
+                # Filtered/omitted entries default to 'invalid' rather than assuming 'valid'
+                validation_status = (
+                    str(val_entry.get("validation_status", "invalid"))
+                    if val_entry is not None
+                    else "invalid"
+                )
                 existing_refs.append(
                     WorkflowEvidenceRef(
                         paper_id=pid,
@@ -273,7 +324,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
                         venue=paper.venue[:255] if paper.venue else None,
                         source=(paper.source or "unknown")[:64],
                         score=max(0.0, float(paper.score)),
-                        validation_status=str(val_entry.get("validation_status", "valid")),
+                        validation_status=validation_status,
                         doi=paper.doi[:255] if paper.doi else None,
                         url=paper.url[:1000] if paper.url else None,
                     )

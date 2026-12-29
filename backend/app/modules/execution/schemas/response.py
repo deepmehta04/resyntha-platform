@@ -66,7 +66,11 @@ class ExecutionResponse(BaseModel):
         self.workflow_mode = raw_mode if isinstance(raw_mode, str) and raw_mode else "legacy"
 
         raw_reason = meta.get("failure_reason")
-        self.failure_reason = raw_reason if isinstance(raw_reason, str) and raw_reason else None
+        self.failure_reason = (
+            raw_reason
+            if self.status == ExecutionStatus.FAILED and isinstance(raw_reason, str) and raw_reason
+            else None
+        )
 
         if self.status == ExecutionStatus.PENDING:
             self.outcome = ExecutionOutcome.PENDING
