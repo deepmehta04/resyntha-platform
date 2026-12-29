@@ -291,3 +291,98 @@ def test_live_arq_reclaims_abandoned_pending_with_duplicate_jobs() -> None:
             await pool.aclose()
 
     asyncio.run(_run())
+
+
+def test_live_groq_agentic_planning_and_bounded_workflow() -> None:
+    """Controlled live test: invokes ResearchPlanningAgent + bounded graph with GroqProvider."""
+    from contextlib import contextmanager
+
+    from app.config import get_settings
+    from app.contracts import ExecutionContextContract, ResearchPlanInput
+    from app.core.llm.groq import GroqProvider
+    from app.modules.execution.domain.models import ExecutionStatus
+    from app.modules.execution.service.service import ExecutionService
+    from app.modules.research.agents import ResearchPlanningAgent, StructuredLLMRunner
+    from app.modules.research.workflow import (
+        AgenticWorkflowExecutor,
+        WorkflowTerminalOutcome,
+        build_default_workflow_dependencies,
+    )
+    from app.modules.retrieval.service.service import RetrievalService
+    from tests.test_execution_ownership_and_recovery import _seed, _sqlite_session_factory
+
+    settings = get_settings()
+    if not settings.GROQ_API_KEY:
+        pytest.skip("GROQ_API_KEY not configured")
+
+    factory = _sqlite_session_factory()
+    with factory() as setup_db:
+        inv, exe = _seed(setup_db, exec_status=ExecutionStatus.PENDING)
+        inv_id, exec_id = inv.id, exe.id
+        ownership = ExecutionService(setup_db).claim_execution(
+            exec_id, owner_token="live-agentic-worker", lease_ttl_seconds=120.0
+        )
+        assert ownership is not None
+
+    @contextmanager
+    def _scope():
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    async def _run() -> None:
+        provider = GroqProvider()
+        runner = StructuredLLMRunner(
+            provider,
+            max_retries=2,
+            timeout_seconds=60.0,
+            max_tokens=2048,
+        )
+        planner = ResearchPlanningAgent(runner, max_queries=2)
+        plan, _ = await planner.plan(
+            ResearchPlanInput(
+                context=ExecutionContextContract(
+                    investigation_id=inv_id,
+                    execution_id=exec_id,
+                ),
+                research_question="retrieval augmented generation evaluation benchmarks",
+                paper_limit=2,
+                max_refinements=0,
+            )
+        )
+        assert plan.objective
+        assert 1 <= len(plan.sub_queries) <= 2
+
+        retrieval_svc = RetrievalService()
+        try:
+            deps = build_default_workflow_dependencies(
+                llm_provider=provider,
+                retrieval_service=retrieval_svc,
+                session_factory=_scope,
+                ownership=ownership,
+            )
+            executor = AgenticWorkflowExecutor(deps)
+            result = await executor.run(
+                investigation_id=inv_id,
+                research_question="retrieval augmented generation evaluation benchmarks",
+                execution_id=exec_id,
+                ownership_version=ownership.ownership_version,
+                owner_token=ownership.owner_token,
+                attempt_number=ownership.attempt_number,
+                paper_limit=2,
+                max_total_papers=4,
+                max_refinements=0,
+            )
+            assert result.terminal_outcome in (
+                WorkflowTerminalOutcome.SUCCEEDED,
+                WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE,
+            )
+            assert result.token_usage.model_calls >= 2
+            assert result.token_usage.total_tokens > 0
+            assert "research_plan" in result.persisted_artifact_ids
+        finally:
+            await retrieval_svc.aclose()
+
+    asyncio.run(_run())

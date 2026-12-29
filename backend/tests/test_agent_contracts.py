@@ -23,6 +23,9 @@ from app.contracts import (
     EvidenceExtractionInput,
     EvidenceExtractionOutput,
     EvidenceReference,
+    EvidenceSufficiencyInput,
+    EvidenceSufficiencyOutput,
+    EvidenceSufficiencyStatus,
     EvidenceValidationInput,
     EvidenceValidationOutput,
     ExecutionContextContract,
@@ -51,6 +54,7 @@ from app.contracts import (
     SynthesisInput,
     SynthesizedClaim,
     VerifiedCitationEntry,
+    WorkflowEvidenceRef,
 )
 from app.core.llm.base import LLMCapabilities, LLMUsage
 from app.core.llm.exceptions import LLMAPIError
@@ -415,3 +419,40 @@ class TestContractServiceAdaptersAndLLMCapabilities:
         with pytest.raises(LLMAPIError):
             asyncio.run(groq.generate_structured("sys", "user", LLMUsage, max_retries=3))
         assert groq._client.chat.completions.create.await_count == 1
+
+    def test_sufficiency_contract_and_workflow_evidence_ref_validation(self) -> None:
+        ctx = _ctx()
+        ref = WorkflowEvidenceRef(
+            paper_id=uuid.uuid4(),
+            title="GraphRAG Benchmark Paper",
+            abstract_snippet="Compares indexing latency and recall.",
+            source="arxiv",
+            score=0.85,
+            validation_status="valid",
+        )
+        suff_in = EvidenceSufficiencyInput(
+            context=ctx,
+            research_question="How does GraphRAG scale?",
+            evidence_refs=[ref],
+            queries_executed=["graph rag scalability"],
+            refinement_iteration=1,
+            max_refinements=2,
+        )
+        suff_out = EvidenceSufficiencyOutput(
+            sufficiency_status=EvidenceSufficiencyStatus.INSUFFICIENT_BUT_REFINABLE,
+            sufficient_for_synthesis=False,
+            covered_questions=["Indexing overhead"],
+            uncovered_questions=["Query tail latency"],
+            missing_aspects=["p99 query latency"],
+            coverage_ratio=0.5,
+            provider_diversity_count=1,
+            usable_paper_count=1,
+            should_refine=True,
+            rationale="Missing tail latency measurements.",
+        )
+        assert EvidenceSufficiencyOutput.model_validate_json(suff_out.model_dump_json()) == suff_out
+        assert suff_in.evidence_refs[0].paper_id == ref.paper_id
+
+        # SynthesisInput rejects both evidence_items and evidence_refs empty
+        with pytest.raises(ValidationError):
+            SynthesisInput(context=ctx, research_question="Valid research question?")
