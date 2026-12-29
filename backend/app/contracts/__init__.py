@@ -20,6 +20,9 @@ from app.contracts.research import (
     EvidenceExtractionInput,
     EvidenceExtractionOutput,
     EvidenceReference,
+    EvidenceSufficiencyInput,
+    EvidenceSufficiencyOutput,
+    EvidenceSufficiencyStatus,
     EvidenceValidationInput,
     EvidenceValidationOutput,
     ExtractedEvidenceItem,
@@ -45,6 +48,7 @@ from app.contracts.research import (
     SynthesisInput,
     SynthesizedClaim,
     VerifiedCitationEntry,
+    WorkflowEvidenceRef,
 )
 
 __all__ = [
@@ -62,6 +66,9 @@ __all__ = [
     "EvidenceExtractionInput",
     "EvidenceExtractionOutput",
     "EvidenceReference",
+    "EvidenceSufficiencyInput",
+    "EvidenceSufficiencyOutput",
+    "EvidenceSufficiencyStatus",
     "EvidenceValidationInput",
     "EvidenceValidationOutput",
     "ExecutionContextContract",
@@ -91,4 +98,5 @@ __all__ = [
     "SynthesisInput",
     "SynthesizedClaim",
     "VerifiedCitationEntry",
+    "WorkflowEvidenceRef",
 ]

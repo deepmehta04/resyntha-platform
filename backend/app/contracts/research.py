@@ -59,6 +59,9 @@ class ResearchPlanOutput(ContractOutputBase):
     """Structured plan emitted before retrieval begins."""
 
     objective: str = Field(..., min_length=3, max_length=2000)
+    scope: str | None = Field(default=None, max_length=1000)
+    key_questions: list[str] = Field(default_factory=list, max_length=10)
+    search_concepts: list[str] = Field(default_factory=list, max_length=20)
     sub_queries: list[PlannedSubQuery] = Field(..., min_length=1, max_length=5)
     inclusion_criteria: list[str] = Field(default_factory=list, max_length=20)
     expected_evidence_types: list[str] = Field(default_factory=list, max_length=20)
@@ -235,6 +238,63 @@ class EvidenceValidationOutput(ContractOutputBase):
 # ── 7. Research Synthesis (Agent) ────────────────────────────────────────────
 
 
+class WorkflowEvidenceRef(BaseModel):
+    """Compact reference to a persisted paper used in workflow state and synthesis."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    paper_id: uuid.UUID
+    title: str = Field(..., min_length=1, max_length=500)
+    abstract_snippet: str = Field(default="", max_length=1200)
+    year: int | None = None
+    venue: str | None = Field(default=None, max_length=255)
+    source: str = Field(default="unknown", min_length=1, max_length=64)
+    score: float = Field(default=0.0, ge=0.0)
+    validation_status: str | None = Field(default=None, max_length=32)
+    doi: str | None = Field(default=None, max_length=255)
+    url: str | None = Field(default=None, max_length=1000)
+
+
+class EvidenceSufficiencyStatus(StrEnum):
+    """Bounded routing outcome emitted by evidence sufficiency evaluation."""
+
+    SUFFICIENT = "sufficient"
+    INSUFFICIENT_BUT_REFINABLE = "insufficient_but_refinable"
+    INSUFFICIENT_AND_EXHAUSTED = "insufficient_and_exhausted"
+
+
+class EvidenceSufficiencyInput(BaseModel):
+    """Input to the bounded evidence sufficiency evaluation agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    context: ExecutionContextContract
+    research_question: str = Field(..., min_length=3, max_length=2000)
+    plan_objective: str | None = Field(default=None, max_length=2000)
+    key_questions: list[str] = Field(default_factory=list, max_length=10)
+    evidence_refs: list[WorkflowEvidenceRef] = Field(default_factory=list, max_length=200)
+    queries_executed: list[str] = Field(default_factory=list, max_length=30)
+    refinement_iteration: int = Field(default=0, ge=0, le=10)
+    max_refinements: int = Field(default=2, ge=0, le=5)
+
+
+class EvidenceSufficiencyOutput(ContractOutputBase):
+    """Structured decision controlling synthesis vs query refinement."""
+
+    sufficiency_status: EvidenceSufficiencyStatus
+    sufficient_for_synthesis: bool
+    covered_questions: list[str] = Field(default_factory=list, max_length=10)
+    uncovered_questions: list[str] = Field(default_factory=list, max_length=10)
+    missing_aspects: list[str] = Field(default_factory=list, max_length=20)
+    coverage_ratio: ConfidenceScore = 0.0
+    provider_diversity_count: int = Field(default=0, ge=0)
+    usable_paper_count: int = Field(default=0, ge=0)
+    should_refine: bool = False
+    rationale: str = Field(..., min_length=3, max_length=2000)
+    deterministic_override_reason: str | None = Field(default=None, max_length=500)
+    usage: LLMUsage | None = None
+
+
 class EvidenceReference(BaseModel):
     """Provenance anchor tying a synthesized claim to an extracted paper."""
 
@@ -264,9 +324,16 @@ class SynthesisInput(BaseModel):
 
     context: ExecutionContextContract
     research_question: str = Field(..., min_length=3, max_length=2000)
-    evidence_items: list[ExtractedEvidenceItem] = Field(..., min_length=1, max_length=200)
+    evidence_items: list[ExtractedEvidenceItem] = Field(default_factory=list, max_length=200)
+    evidence_refs: list[WorkflowEvidenceRef] = Field(default_factory=list, max_length=200)
     landscape: ResearchLandscape | None = None
     max_claims: int = Field(default=15, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def _require_any_evidence(self) -> SynthesisInput:
+        if not self.evidence_items and not self.evidence_refs:
+            raise ValueError("SynthesisInput requires at least one evidence item or evidence ref")
+        return self
 
 
 class ResearchSynthesisOutput(ContractOutputBase):
@@ -274,8 +341,12 @@ class ResearchSynthesisOutput(ContractOutputBase):
 
     executive_summary: str = Field(..., min_length=1, max_length=10000)
     claims: list[SynthesizedClaim] = Field(default_factory=list, max_length=50)
+    supported_findings: list[str] = Field(default_factory=list, max_length=30)
+    contradictory_findings: list[str] = Field(default_factory=list, max_length=20)
     limitations: list[str] = Field(default_factory=list, max_length=30)
     unresolved_gaps: list[str] = Field(default_factory=list, max_length=30)
+    unresolved_questions: list[str] = Field(default_factory=list, max_length=20)
+    insufficient_evidence_areas: list[str] = Field(default_factory=list, max_length=20)
     usage: LLMUsage | None = None
 
     @model_validator(mode="after")
