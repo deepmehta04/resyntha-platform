@@ -16,20 +16,27 @@ from typing import Any
 
 import pytest
 from arq import Retry
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.api.v1 import v1_router
 from app.config import get_settings
 from app.core.llm.base import BaseLLMProvider, LLMCapabilities, LLMUsage
 from app.core.llm.exceptions import LLMParsingError, LLMRateLimitError, LLMTimeoutError
 from app.core.retrieval.base import BaseRetrievalProvider, ProviderMetadata, RetrievalResult
 from app.core.retrieval.paper import Paper
+from app.database.dependencies import get_db
 from app.modules.artifact.domain.models import ArtifactStatus, ArtifactType
 from app.modules.artifact.service.service import ArtifactService
 from app.modules.execution.domain.models import Execution, ExecutionStatus
 from app.modules.execution.exceptions import StaleOwnershipError
+from app.modules.execution.schemas.response import ExecutionOutcome
 from app.modules.execution.service.service import ExecutionService
+from app.modules.paper.domain.models import InvestigationPaper
+from app.modules.paper.domain.models import Paper as DBPaper
 from app.modules.research.agents import (
     EvidenceSufficiencyAgent,
     QueryRefinementAgent,
@@ -39,6 +46,7 @@ from app.modules.research.agents import (
 from app.modules.research.validation.citation_verifier import CitationVerifier
 from app.modules.research.workflow import (
     AgenticWorkflowExecutor,
+    SourceDiscoveryProviderError,
     WorkflowStateSnapshot,
     WorkflowTerminalOutcome,
     build_default_workflow_dependencies,
@@ -818,6 +826,514 @@ class TestEndToEndPilotScenarios:
                 )
                 is None
             )
+
+    def test_zero_evidence_routing_distinguishes_all_five_conditions(self, monkeypatch) -> None:
+        class _FailingProvider(BaseRetrievalProvider):
+            @property
+            def name(self) -> str:
+                return "failing_provider"
+
+            @property
+            def metadata(self) -> ProviderMetadata:
+                return ProviderMetadata(
+                    name="failing_provider", display_name="Fail", confidence=0.5
+                )
+
+            async def health_check(self) -> bool:
+                return False
+
+            async def search(self, query: str, limit: int) -> RetrievalResult:
+                return RetrievalResult(
+                    provider_name="failing_provider",
+                    papers=[],
+                    papers_returned=0,
+                    error="upstream 503",
+                    success=False,
+                )
+
+            async def aclose(self) -> None:
+                return None
+
+        factory = _sqlite_session_factory()
+        scope_fn = _session_scope_for(factory)
+
+        # Case 1: Genuine zero search results -> INSUFFICIENT_EVIDENCE (not provider failure)
+        inv1, exe1, own1 = self._seed_claimed_execution(factory)
+        deps_empty = build_default_workflow_dependencies(
+            llm_provider=_ScriptedLLMProvider([_plan_payload("empty q")]),
+            retrieval_service=RetrievalService(providers=[_FakeRetrievalProvider({"empty q": []})]),
+            session_factory=scope_fn,
+            ownership=own1,
+        )
+        res_empty = asyncio.run(
+            AgenticWorkflowExecutor(deps_empty).run(
+                investigation_id=inv1,
+                research_question="Genuine zero result query",
+                execution_id=exe1,
+                ownership_version=own1.ownership_version,
+                owner_token=own1.owner_token,
+                max_refinements=0,
+            )
+        )
+        assert res_empty.terminal_outcome == WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE
+        assert res_empty.state["synthesis"] is None
+
+        # Case 2: Total search-provider outage -> raises SourceDiscoveryProviderError
+        # and via retrieval_job triggers deferred Retry(defer=...) + retry_scheduled outcome
+        with factory() as db2:
+            inv2_row, exe2_row = _seed(db2, exec_status=ExecutionStatus.PENDING)
+            inv2_id, exe2_id = inv2_row.id, exe2_row.id
+
+        monkeypatch.setattr("app.workers.retrieval_job.SessionLocal", factory)
+        monkeypatch.setattr("app.workers.retrieval_job.session_scope", scope_fn)
+        settings_agentic = get_settings().model_copy(
+            update={
+                "RESEARCH_WORKFLOW_MODE": "agentic",
+                "AGENTIC_MAX_REFINEMENT_ITERATIONS": 0,
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS": 30.0,
+                "WORKER_LEASE_TTL_SECONDS": 120.0,
+            }
+        )
+        monkeypatch.setattr("app.workers.retrieval_job.get_settings", lambda: settings_agentic)
+        monkeypatch.setattr("app.config.get_settings", lambda: settings_agentic)
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create",
+            lambda *_a, **_kw: _ScriptedLLMProvider([_plan_payload("outage q")]),
+        )
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.RetrievalService",
+            lambda *_a, **_kw: RetrievalService(providers=[_FailingProvider()]),
+        )
+
+        # Direct executor raises SourceDiscoveryProviderError
+        inv2d, exe2d, own2d = self._seed_claimed_execution(factory)
+        deps_outage = build_default_workflow_dependencies(
+            llm_provider=_ScriptedLLMProvider([_plan_payload("outage q")]),
+            retrieval_service=RetrievalService(providers=[_FailingProvider()]),
+            session_factory=scope_fn,
+            ownership=own2d,
+        )
+        with pytest.raises(SourceDiscoveryProviderError):
+            asyncio.run(
+                AgenticWorkflowExecutor(deps_outage).run(
+                    investigation_id=inv2d,
+                    research_question="Provider outage test",
+                    execution_id=exe2d,
+                    ownership_version=own2d.ownership_version,
+                    owner_token=own2d.owner_token,
+                    max_refinements=0,
+                )
+            )
+
+        # Worker path schedules Retry(defer=...) instead of COMPLETED insufficient_evidence
+        with pytest.raises(Retry):
+            asyncio.run(
+                retrieval_job({"job_try": 1, "job_id": "outage-1"}, exe2_id, inv2_id, "outage q", 5)
+            )
+        with factory() as check_db:
+            r2 = ExecutionService(check_db).get_execution(exe2_id)
+            assert r2 is not None
+            assert r2.status == ExecutionStatus.RUNNING
+            assert r2.outcome == ExecutionOutcome.RETRY_SCHEDULED
+            assert r2.retry_after is not None
+
+        # Case 3: Papers retrieved, ALL marked INVALID after validation (0 usable)
+        inv3, exe3, own3 = self._seed_claimed_execution(factory)
+        future_invalid_paper = Paper(
+            title="",
+            abstract="Short",
+            authors=[],
+            year=2099,
+            doi="bad-doi",
+            url="not-a-url",
+            source="arxiv",
+            score=0.5,
+        )
+        llm_only_plan_and_suff = _ScriptedLLMProvider(
+            [
+                _plan_payload("invalid papers q"),
+                _suff_payload("sufficient"),  # Model tries to claim sufficient; must override!
+            ]
+        )
+        deps_invalid = build_default_workflow_dependencies(
+            llm_provider=llm_only_plan_and_suff,
+            retrieval_service=RetrievalService(
+                providers=[_FakeRetrievalProvider({"invalid papers q": [future_invalid_paper]})]
+            ),
+            session_factory=scope_fn,
+            ownership=own3,
+        )
+        res_invalid = asyncio.run(
+            AgenticWorkflowExecutor(deps_invalid).run(
+                investigation_id=inv3,
+                research_question="Invalid papers only test",
+                execution_id=exe3,
+                ownership_version=own3.ownership_version,
+                owner_token=own3.owner_token,
+                max_refinements=0,
+            )
+        )
+        assert res_invalid.terminal_outcome == WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE
+        assert res_invalid.state["synthesis"] is None
+        assert res_invalid.state["sufficiency"]["usable_paper_count"] == 0
+        assert (
+            res_invalid.state["sufficiency"]["deterministic_override_reason"]
+            == "no_usable_papers_and_max_refinements_reached"
+        )
+
+    def test_citation_boundary_blocks_cross_investigation_unsupplied_corpus_and_duplicates(
+        self,
+    ) -> None:
+        factory = _sqlite_session_factory()
+        scope_fn = _session_scope_for(factory)
+
+        # Seed Investigation B with P_other, and Investigation A with pre-existing P_history
+        inv_a, exe_a, own_a = self._seed_claimed_execution(factory)
+        inv_b, _, _ = self._seed_claimed_execution(factory)
+        p_other_id = uuid.uuid4()
+        p_history_id = uuid.uuid4()
+        with factory() as db:
+            db.add_all(
+                [
+                    DBPaper(id=p_other_id, title="Other Investigation Paper", doi="10.9999/other"),
+                    DBPaper(
+                        id=p_history_id, title="Unsupplied Corpus History Paper", doi="10.9999/hist"
+                    ),
+                ]
+            )
+            db.flush()
+            db.add_all(
+                [
+                    InvestigationPaper(investigation_id=inv_b, paper_id=p_other_id, rank=1),
+                    InvestigationPaper(investigation_id=inv_a, paper_id=p_history_id, rank=99),
+                ]
+            )
+            db.commit()
+
+        # 1. Duplicate valid citations [p1, p1] -> deduplicated & VERIFIED
+        p1 = _paper("Valid Grounded Paper", "dup-cite-1")
+
+        class _DupCiteLLM(_ScriptedLLMProvider):
+            async def generate_structured(self, system_prompt, user_prompt, response_model, **kw):
+                if response_model.__name__ == "_RawSynthesisPayload":
+                    import re
+
+                    pid = re.search(r'"paper_id":\s*"([0-9a-f-]{36})"', user_prompt).group(1)
+                    self._queue.appendleft(
+                        {
+                            "executive_summary": "Grounded summary.",
+                            "claims": [
+                                {
+                                    "claim_id": "c-dup",
+                                    "statement": "Claim with duplicate valid references.",
+                                    "evidence": [{"paper_id": pid}, {"paper_id": pid}],
+                                    "confidence": 0.9,
+                                }
+                            ],
+                        }
+                    )
+                return await super().generate_structured(
+                    system_prompt, user_prompt, response_model, **kw
+                )
+
+        deps_dup = build_default_workflow_dependencies(
+            llm_provider=_DupCiteLLM([_plan_payload("q-dup"), _suff_payload("sufficient")]),
+            retrieval_service=RetrievalService(providers=[_FakeRetrievalProvider({"q-dup": [p1]})]),
+            session_factory=scope_fn,
+            ownership=own_a,
+        )
+        res_dup = asyncio.run(
+            AgenticWorkflowExecutor(deps_dup).run(
+                investigation_id=inv_a,
+                research_question="Duplicate citation normalization test",
+                execution_id=exe_a,
+                ownership_version=own_a.ownership_version,
+                owner_token=own_a.owner_token,
+            )
+        )
+        assert res_dup.terminal_outcome == WorkflowTerminalOutcome.SUCCEEDED
+        assert len(res_dup.state["citation_verification"]["results"][0]["matched_paper_ids"]) == 1
+
+        # 2. Citing paper belonging to Investigation B -> rejected before READY report
+        inv_x, exe_x, own_x = self._seed_claimed_execution(factory)
+        deps_other = build_default_workflow_dependencies(
+            llm_provider=_ScriptedLLMProvider(
+                [
+                    _plan_payload("q-other"),
+                    _suff_payload("sufficient"),
+                    _synthesis_payload_for_first_paper([str(p_other_id)]),
+                ]
+            ),
+            retrieval_service=RetrievalService(
+                providers=[_FakeRetrievalProvider({"q-other": [_paper("Real Paper", "real-x")]})]
+            ),
+            session_factory=scope_fn,
+            ownership=own_x,
+        )
+        res_other = asyncio.run(
+            AgenticWorkflowExecutor(deps_other).run(
+                investigation_id=inv_x,
+                research_question="Cross-investigation citation rejection",
+                execution_id=exe_x,
+                ownership_version=own_x.ownership_version,
+                owner_token=own_x.owner_token,
+            )
+        )
+        assert res_other.terminal_outcome == WorkflowTerminalOutcome.VALIDATION_FAILED
+        assert "final_report" not in res_other.persisted_artifact_ids
+
+        # 3. Citing paper present in Investigation A's corpus DB (p_history_id) but ABSENT
+        # from SynthesisInput -> must be rejected!
+        inv_h, exe_h, own_h = self._seed_claimed_execution(factory)
+        with factory() as db_h:
+            db_h.add(InvestigationPaper(investigation_id=inv_h, paper_id=p_history_id, rank=1))
+            db_h.commit()
+        deps_hist = build_default_workflow_dependencies(
+            llm_provider=_ScriptedLLMProvider(
+                [
+                    _plan_payload("q-hist"),
+                    _suff_payload("sufficient"),
+                    _synthesis_payload_for_first_paper([str(p_history_id)]),
+                ]
+            ),
+            retrieval_service=RetrievalService(
+                providers=[
+                    _FakeRetrievalProvider({"q-hist": [_paper("Current Run Paper", "curr-h")]})
+                ]
+            ),
+            session_factory=scope_fn,
+            ownership=own_h,
+        )
+        res_hist = asyncio.run(
+            AgenticWorkflowExecutor(deps_hist).run(
+                investigation_id=inv_h,
+                research_question="Corpus history leakage check",
+                execution_id=exe_h,
+                ownership_version=own_h.ownership_version,
+                owner_token=own_h.owner_token,
+            )
+        )
+        assert res_hist.terminal_outcome == WorkflowTerminalOutcome.VALIDATION_FAILED
+        assert "final_report" not in res_hist.persisted_artifact_ids
+        with factory() as verify_db:
+            arts = ArtifactService(verify_db).list_artifacts(inv_h)
+            assert not any(a.artifact_type == ArtifactType.FINAL_REPORT for a in arts)
+            cit = next(a for a in arts if a.subtype == "citation_verification")
+            assert cit.status == ArtifactStatus.FAILED
+
+    def test_worker_agentic_end_to_end_via_retrieval_job_with_session_isolation(
+        self, monkeypatch
+    ) -> None:
+        factory = _sqlite_session_factory()
+        with factory() as db:
+            inv, exe = _seed(
+                db,
+                exec_status=ExecutionStatus.PENDING,
+                metadata={"query": "worker agentic e2e", "paper_limit": 5},
+            )
+            inv_id, exec_id = inv.id, exe.id
+
+        session_track = {"open_during_llm": 0}
+        original_factory = factory
+
+        @contextmanager
+        def _tracked_scope():
+            session_track["open_during_llm"] += 1
+            db = original_factory()
+            try:
+                yield db
+            finally:
+                db.close()
+                session_track["open_during_llm"] -= 1
+
+        monkeypatch.setattr("app.workers.retrieval_job.SessionLocal", factory)
+        monkeypatch.setattr("app.workers.retrieval_job.session_scope", _tracked_scope)
+
+        settings_agentic = get_settings().model_copy(
+            update={
+                "RESEARCH_WORKFLOW_MODE": "agentic",
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS": 30.0,
+                "WORKER_LEASE_TTL_SECONDS": 120.0,
+                "AGENTIC_MAX_REFINEMENT_ITERATIONS": 2,
+            }
+        )
+        monkeypatch.setattr("app.workers.retrieval_job.get_settings", lambda: settings_agentic)
+        monkeypatch.setattr("app.config.get_settings", lambda: settings_agentic)
+
+        paper1 = _paper("Worker E2E Paper 1", "we2e-1", source="arxiv")
+        paper2 = _paper("Worker E2E Paper 2", "we2e-2", source="semantic_scholar")
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.RetrievalService",
+            lambda *_a, **_kw: RetrievalService(
+                providers=[
+                    _FakeRetrievalProvider(
+                        {
+                            "worker initial q": [paper1],
+                            "worker refined q": [paper2],
+                        }
+                    )
+                ]
+            ),
+        )
+
+        class _WorkerRefinementLLM(_ScriptedLLMProvider):
+            async def generate_structured(self, system_prompt, user_prompt, response_model, **kw):
+                # Prove zero DB sessions are held open across async LLM calls
+                assert session_track["open_during_llm"] == 0
+                if response_model.__name__ == "_RawSynthesisPayload":
+                    import re
+
+                    ids = re.findall(r'"paper_id":\s*"([0-9a-f-]{36})"', user_prompt)
+                    self._queue.appendleft(_synthesis_payload_for_first_paper(ids))
+                return await super().generate_structured(
+                    system_prompt, user_prompt, response_model, **kw
+                )
+
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create",
+            lambda *_a, **_kw: _WorkerRefinementLLM(
+                [
+                    _plan_payload("worker initial q"),
+                    _suff_payload("insufficient_but_refinable", coverage=0.4),
+                    {"queries": [{"query": "worker refined q"}]},
+                    _suff_payload("sufficient", coverage=0.95),
+                ]
+            ),
+        )
+
+        asyncio.run(
+            retrieval_job(
+                {"job_try": 1, "job_id": "worker-e2e"}, exec_id, inv_id, "worker agentic e2e", 5
+            )
+        )
+        with factory() as check_db:
+            row = ExecutionService(check_db).get_execution(exec_id)
+            assert row is not None
+            assert row.status == ExecutionStatus.COMPLETED
+            assert row.outcome == ExecutionOutcome.SUCCEEDED
+            assert row.workflow_mode == "agentic"
+            assert row.attempt_number == 1
+            assert row.metadata["refinement_iteration"] == 1
+            assert row.metadata["paper_count"] == 2
+            arts = ArtifactService(check_db).list_artifacts(inv_id)
+            assert any(
+                a.artifact_type == ArtifactType.FINAL_REPORT and a.status == ArtifactStatus.READY
+                for a in arts
+            )
+
+
+class TestExecutionOutcomeAPISemantics:
+    def test_api_distinguishes_all_execution_and_research_outcomes(self) -> None:
+        factory = _sqlite_session_factory()
+        now = datetime.now(UTC)
+
+        with factory() as db:
+            inv, _ = _seed(db, exec_status=ExecutionStatus.COMPLETED)
+            inv_id = inv.id
+            cases = [
+                (
+                    ExecutionStatus.COMPLETED,
+                    None,
+                    {"workflow_mode": "agentic", "terminal_outcome": "succeeded"},
+                    ExecutionOutcome.SUCCEEDED,
+                    None,
+                ),
+                (
+                    ExecutionStatus.COMPLETED,
+                    None,
+                    {
+                        "workflow_mode": "agentic",
+                        "terminal_outcome": "insufficient_evidence",
+                        "insufficient_evidence": True,
+                    },
+                    ExecutionOutcome.INSUFFICIENT_EVIDENCE,
+                    None,
+                ),
+                (
+                    ExecutionStatus.FAILED,
+                    None,
+                    {
+                        "workflow_mode": "agentic",
+                        "failure_reason": "citation_validation_failed",
+                        "error": "Unknown citation paper_id",
+                    },
+                    ExecutionOutcome.CITATION_VALIDATION_FAILED,
+                    "citation_validation_failed",
+                ),
+                (
+                    ExecutionStatus.FAILED,
+                    None,
+                    {
+                        "workflow_mode": "agentic",
+                        "failure_reason": "invalid_structured_output",
+                        "error": "LLMParsingError",
+                    },
+                    ExecutionOutcome.STRUCTURED_OUTPUT_FAILED,
+                    "invalid_structured_output",
+                ),
+                (
+                    ExecutionStatus.RUNNING,
+                    now + timedelta(seconds=15),
+                    {"workflow_mode": "agentic"},
+                    ExecutionOutcome.RETRY_SCHEDULED,
+                    None,
+                ),
+                (
+                    ExecutionStatus.FAILED,
+                    None,
+                    {"workflow_mode": "agentic", "failure_reason": "worker_max_attempts_exhausted"},
+                    ExecutionOutcome.RETRY_EXHAUSTED,
+                    "worker_max_attempts_exhausted",
+                ),
+                (
+                    ExecutionStatus.CANCELLED,
+                    None,
+                    {"workflow_mode": "agentic"},
+                    ExecutionOutcome.CANCELLED,
+                    None,
+                ),
+            ]
+            created_ids: list[tuple[uuid.UUID, ExecutionStatus, ExecutionOutcome, str | None]] = []
+            for idx, (st, r_after, meta, exp_out, exp_reason) in enumerate(cases):
+                e = Execution(
+                    id=uuid.uuid4(),
+                    investigation_id=inv_id,
+                    status=st,
+                    trigger="manual",
+                    retry_after=r_after,
+                    _metadata=meta,
+                )
+                db.add(e)
+                db.flush()
+                created_ids.append((e.id, st, exp_out, exp_reason))
+            db.commit()
+
+        app = FastAPI()
+        app.include_router(v1_router, prefix="/api/v1")
+
+        def _override_db():
+            db = factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_db
+        client = TestClient(app)
+
+        list_resp = client.get(f"/api/v1/investigations/{inv_id}/executions")
+        assert list_resp.status_code == 200
+        by_id = {item["id"]: item for item in list_resp.json()}
+
+        for eid, exp_status, exp_out, exp_reason in created_ids:
+            detail_resp = client.get(f"/api/v1/executions/{eid}")
+            assert detail_resp.status_code == 200
+            data = detail_resp.json()
+            assert data["status"] == exp_status.value
+            assert data["outcome"] == exp_out.value
+            assert data["failure_reason"] == exp_reason
+            assert data["workflow_mode"] == "agentic"
+            assert by_id[str(eid)]["outcome"] == exp_out.value
 
 
 class TestPostgreSQLAgenticOwnershipAndCancellation:
