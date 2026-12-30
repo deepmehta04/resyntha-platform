@@ -109,6 +109,7 @@ class TestReadiness:
     def test_ready_success(self, client: TestClient) -> None:
         with (
             patch("app.health.service._check_db", return_value=True),
+            patch("app.health.service._check_schema", return_value=(True, None)),
             patch("app.health.service._check_redis", AsyncMock(return_value=True)),
             patch(
                 "app.health.service.check_llm",
@@ -121,6 +122,7 @@ class TestReadiness:
         assert body["status"] == "ready"
         components = body["components"]
         assert "database" in components
+        assert "schema" in components
         assert "redis" in components
         assert "llm" in components
         assert "embedding" in components
@@ -171,6 +173,7 @@ class TestReadiness:
     def test_llm_configured_is_considered_healthy(self, client: TestClient) -> None:
         with (
             patch("app.health.service._check_db", return_value=True),
+            patch("app.health.service._check_schema", return_value=(True, None)),
             patch("app.health.service._check_redis", AsyncMock(return_value=True)),
             patch(
                 "app.health.service.check_llm",
@@ -181,6 +184,104 @@ class TestReadiness:
         assert resp.status_code == status.HTTP_200_OK
         llm_status = resp.json()["components"]["llm"]["status"]
         assert llm_status in ("healthy", "configured")
+
+    def test_ready_schema_mismatch_returns_503(self, client: TestClient) -> None:
+        with (
+            patch("app.health.service._check_db", return_value=True),
+            patch(
+                "app.health.service._check_schema",
+                return_value=(
+                    False,
+                    "database schema revision mismatch (current=old, expected=head)",
+                ),
+            ),
+            patch("app.health.service._check_redis", AsyncMock(return_value=True)),
+            patch(
+                "app.health.service.check_llm",
+                AsyncMock(return_value=ComponentHealth(status="configured")),
+            ),
+        ):
+            resp = client.get("/api/v1/ready")
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        body = resp.json()
+        assert body["status"] == "not_ready"
+        assert body["components"]["schema"]["status"] == "unhealthy"
+        assert "mismatch" in body["components"]["schema"]["reason"]
+
+    def test_ready_probe_timeouts_return_503(self, client: TestClient) -> None:
+        with (
+            patch("app.health.service._check_db", side_effect=TimeoutError("timed out")),
+            patch(
+                "app.health.service._check_redis", AsyncMock(side_effect=TimeoutError("timed out"))
+            ),
+            patch(
+                "app.health.service.check_llm",
+                AsyncMock(return_value=ComponentHealth(status="configured")),
+            ),
+        ):
+            resp = client.get("/api/v1/ready")
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        body = resp.json()
+        assert body["components"]["database"]["status"] == "unhealthy"
+        assert "timed out" in body["components"]["database"]["reason"]
+        assert body["components"]["redis"]["status"] == "unhealthy"
+        assert "timed out" in body["components"]["redis"]["reason"]
+        assert body["components"]["schema"]["status"] == "unhealthy"
+
+    def test_live_and_health_unaffected_by_missing_llm_key(self, client: TestClient) -> None:
+        with (
+            patch("app.health.service._check_db", return_value=False),
+            patch("app.health.service._check_redis", AsyncMock(return_value=False)),
+        ):
+            assert client.get("/api/v1/live").status_code == status.HTTP_200_OK
+            assert client.get("/api/v1/health").status_code == status.HTTP_200_OK
+
+    def test_ready_allows_disabled_embeddings(self, client: TestClient) -> None:
+        with (
+            patch("app.health.service._check_db", return_value=True),
+            patch("app.health.service._check_schema", return_value=(True, None)),
+            patch("app.health.service._check_redis", AsyncMock(return_value=True)),
+            patch(
+                "app.health.service.check_llm",
+                AsyncMock(return_value=ComponentHealth(status="configured")),
+            ),
+            patch(
+                "app.health.service.get_settings",
+                return_value=type(
+                    "_S",
+                    (),
+                    {
+                        "HEALTH_CHECK_TIMEOUT_SECONDS": 2.5,
+                        "EMBEDDING_PROVIDER": "none",
+                        "REDIS_URL": "redis://localhost:6379/0",
+                        "LLM_PROVIDER": "groq",
+                        "GROQ_API_KEY": "k",
+                    },
+                )(),
+            ),
+        ):
+            resp = client.get("/api/v1/ready")
+        assert resp.status_code == status.HTTP_200_OK
+        assert resp.json()["components"]["embedding"]["status"] == "disabled"
+
+    def test_ready_unhealthy_when_local_embeddings_package_missing(
+        self, client: TestClient
+    ) -> None:
+        with (
+            patch("app.health.service._check_db", return_value=True),
+            patch("app.health.service._check_schema", return_value=(True, None)),
+            patch("app.health.service._check_redis", AsyncMock(return_value=True)),
+            patch(
+                "app.health.service.check_llm",
+                AsyncMock(return_value=ComponentHealth(status="configured")),
+            ),
+            patch("app.health.service.importlib.util.find_spec", return_value=None),
+        ):
+            resp = client.get("/api/v1/ready")
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        emb = resp.json()["components"]["embedding"]
+        assert emb["status"] == "unhealthy"
+        assert "sentence-transformers" in emb["reason"]
 
 
 class TestComponentHealth:

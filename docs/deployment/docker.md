@@ -9,10 +9,11 @@ docker compose up --build
 This starts:
 | Service     | Port     | Notes                          |
 |-------------|----------|--------------------------------|
-| PostgreSQL  | `:5432`  | Persistent volume              |
+| PostgreSQL  | `:5432`  | Persistent volume (`pgvector`) |
 | Redis       | `:6379`  | Persistent volume              |
-| Backend     | `:8000`  | FastAPI + Uvicorn              |
-| Worker      | —        | ARQ background worker          |
+| Migrate     | —        | One-shot `alembic upgrade head`|
+| Backend     | `:8000`  | FastAPI + Uvicorn (waits for `migrate`) |
+| Worker      | —        | ARQ background worker (waits for `migrate`) |
 | Frontend    | `:80`    | Nginx serving SPA + API proxy  |
 
 Open [http://localhost](http://localhost) for the application.  
@@ -39,10 +40,12 @@ Data volumes (`postgres_data`, `redis_data`) persist across restarts.
 
 | Stage    | Base              | Purpose                              |
 |----------|-------------------|--------------------------------------|
-| `builder`| `python:3.12-slim`| Install build deps + Python packages |
-| `runtime`| `python:3.12-slim`| Minimal runtime with venv + app code |
+| `builder`| `python:3.12-slim`| Install build deps, pinned packages (`constraints.txt`), CPU-only PyTorch when `INSTALL_EMBEDDINGS=true`, and `app/` wheel |
+| `runtime`| `python:3.12-slim`| Minimal runtime with `/venv`, `alembic/`, and `entrypoint.sh` |
 
 - Runs as non-root `appuser` (uid 1000)
+- `INSTALL_EMBEDDINGS=true` (default) uses PyTorch CPU wheels (`https://download.pytorch.org/whl/cpu`) with no CUDA/Triton packages; set `--build-arg INSTALL_EMBEDDINGS=false` and `EMBEDDING_PROVIDER=none` for lean API-only builds
+- `RUN_MIGRATIONS_ON_STARTUP=false` (default): migrations run via the dedicated `migrate` Compose service or pre-deploy hook; set `true` only on single-instance deployments without pre-deploy support
 - Healthcheck: `GET /api/v1/live` every 30s
 
 ### Frontend (`frontend/Dockerfile`)

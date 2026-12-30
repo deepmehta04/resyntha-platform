@@ -105,7 +105,7 @@ Review and adjust:
 
 ## CI/CD
 
-- [ ] Backend CI passes (Python 3.12 + 3.13 matrix)
+- [ ] Backend CI passes (Python 3.12 with `constraints.txt`)
 - [ ] Frontend CI passes (Node 20 + 22 matrix)
 - [ ] Quality checks pass (pip-audit, npm audit, gitleaks)
 - [ ] CI runs on every push and PR
@@ -116,7 +116,7 @@ Review and adjust:
 
 ## Deployment & Execution Migration Rollout (`5f1b6d843b33`)
 
-> Legacy pre-Phase-2A workers do **not** enforce `owner_token`, `ownership_version`, or lease fencing. Also note that `backend/Dockerfile` runs `alembic upgrade head` in the API container `CMD`, while `docker-compose.yml` starts `worker` in parallel (`depends_on: postgres/redis`). Do not run mixed old/new workers concurrently or start updated workers before migrations finish.
+> Legacy pre-Phase-2A workers do **not** enforce `owner_token`, `ownership_version`, or lease fencing. Run `alembic upgrade head` once before starting updated API or worker containers (`docker-compose.yml` enforces this with the `migrate` one-shot service; multi-replica Render/cloud deployments must use a Pre-Deploy Command with `RUN_MIGRATIONS_ON_STARTUP=false`). Do not run mixed old/new workers concurrently or start updated workers before migrations finish.
 
 1. [ ] Drain or stop existing API and worker processes before applying ownership migrations
 2. [ ] Create a database backup or Neon recovery snapshot/branch
@@ -131,7 +131,7 @@ Review and adjust:
 
 ## Monitoring (Post-Deployment)
 
-- [ ] Verify `/api/v1/ready` reports all components healthy (`database`, `redis`, `llm`, `embedding`, `worker`)
+- [ ] Verify `/api/v1/ready` reports all components acceptable (`database`, `schema`, `redis`, `llm`, `embedding`, `worker`)
 - [ ] Verify API responses are not degraded (latency, error rate)
 - [ ] Verify frontend loads and communicates with backend
 - [ ] Verify copilot chat works and returns citations
