@@ -40,10 +40,15 @@ function stripTrailingSlash(value: string): string {
  * empty URLs, malformed URLs, or ``localhost`` targets when served from a
  * non-localhost public origin.
  */
+function isVercelHost(hostname: string | undefined): boolean {
+  return Boolean(hostname && hostname.toLowerCase().endsWith(".vercel.app"));
+}
+
 export function resolveApiUrl(
   configuredUrl: string | undefined,
   mode: string | undefined,
   runtimeHostname?: string,
+  deploymentTarget?: string,
 ): string {
   const trimmed = configuredUrl?.trim() ?? "";
 
@@ -56,6 +61,12 @@ export function resolveApiUrl(
     }
 
     if (trimmed.startsWith("/")) {
+      if (deploymentTarget === "vercel" || isVercelHost(runtimeHostname)) {
+        throw new Error(
+          "Relative VITE_API_URL (e.g. '/api/v1') cannot be used on Vercel without a backend rewrite proxy. " +
+            "Set VITE_API_URL to your explicit HTTPS backend URL (e.g. https://api.resyntha.app/api/v1).",
+        );
+      }
       return stripTrailingSlash(trimmed);
     }
 
@@ -110,7 +121,12 @@ export interface AppEnv {
 }
 
 export const env: AppEnv = {
-  apiUrl: resolveApiUrl(read("VITE_API_URL"), currentMode, browserHostname),
+  apiUrl: resolveApiUrl(
+    read("VITE_API_URL"),
+    currentMode,
+    browserHostname,
+    read("VITE_DEPLOYMENT_TARGET"),
+  ),
   isTest: Boolean(isTest && currentMode === "test"),
   isDev: currentMode !== "production",
   isProd: currentMode === "production",

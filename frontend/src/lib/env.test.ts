@@ -17,10 +17,16 @@ describe("resolveApiUrl", () => {
     expect(resolveApiUrl("/api/v1/", "production")).toBe("/api/v1");
   });
 
-  it("allows relative reverse-proxy API paths in production", () => {
+  it("allows relative reverse-proxy API paths in production except on Vercel hosts", () => {
     expect(resolveApiUrl("/api/v1", "production", "app.resyntha.app")).toBe(
       "/api/v1",
     );
+    expect(() =>
+      resolveApiUrl("/api/v1", "production", "resyntha.vercel.app"),
+    ).toThrow(/Vercel/);
+    expect(() =>
+      resolveApiUrl("/api/v1", "production", "app.example.com", "vercel"),
+    ).toThrow(/Vercel/);
   });
 
   it("rejects missing URL or PENDING_BACKEND_URL placeholder in production", () => {
