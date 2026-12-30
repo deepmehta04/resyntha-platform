@@ -177,6 +177,17 @@ class Settings(BaseSettings):
     PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS: int = 3
 
     # ------------------------------------------------------------------
+    # Research workflow (Phase 2B bounded LangGraph pilot)
+    # ------------------------------------------------------------------
+    RESEARCH_WORKFLOW_MODE: str = "legacy"
+    AGENTIC_MAX_REFINEMENT_ITERATIONS: int = 2
+    AGENTIC_MAX_PAPERS_PER_ITERATION: int = 10
+    AGENTIC_MAX_TOTAL_PAPERS: int = 30
+    AGENTIC_MAX_SEARCH_QUERIES: int = 3
+    AGENTIC_STRUCTURED_OUTPUT_RETRIES: int = 2
+    AGENTIC_MODEL_TIMEOUT_SECONDS: float = 120.0
+
+    # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
     METRICS_ENABLED: bool = True

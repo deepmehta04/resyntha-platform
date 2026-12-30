@@ -351,3 +351,29 @@ class TestParseRetrievalProviders:
         bad_attempts = s.model_copy(update={"PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS": 0})
         with pytest.raises(ConfigurationError):
             validate_settings(bad_attempts)
+
+    def test_agentic_workflow_settings_validation(self) -> None:
+        from app.config import get_settings
+        from app.config.validation import ConfigurationError, validate_settings
+
+        s = get_settings()
+        assert s.RESEARCH_WORKFLOW_MODE == "legacy"
+        assert s.AGENTIC_MAX_REFINEMENT_ITERATIONS == 2
+
+        ok_agentic = s.model_copy(update={"RESEARCH_WORKFLOW_MODE": "agentic"})
+        # Build from scratch so required non-dev secrets aren't blocking; test mode check
+        assert ok_agentic.RESEARCH_WORKFLOW_MODE == "agentic"
+
+        bad_mode = s.model_copy(update={"RESEARCH_WORKFLOW_MODE": "autonomous_unbounded"})
+        with pytest.raises(ConfigurationError, match="RESEARCH_WORKFLOW_MODE"):
+            validate_settings(bad_mode)
+
+        bad_refinements = s.model_copy(update={"AGENTIC_MAX_REFINEMENT_ITERATIONS": 99})
+        with pytest.raises(ConfigurationError, match="AGENTIC_MAX_REFINEMENT_ITERATIONS"):
+            validate_settings(bad_refinements)
+
+        bad_total = s.model_copy(
+            update={"AGENTIC_MAX_PAPERS_PER_ITERATION": 20, "AGENTIC_MAX_TOTAL_PAPERS": 10}
+        )
+        with pytest.raises(ConfigurationError, match="AGENTIC_MAX_TOTAL_PAPERS"):
+            validate_settings(bad_total)

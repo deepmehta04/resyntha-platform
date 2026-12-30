@@ -1,0 +1,169 @@
+"""Executor wrapping the compiled LangGraph workflow for API/worker callers."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from app.config import get_settings
+from app.config.settings import parse_retrieval_providers
+from app.core.llm.base import BaseLLMProvider
+from app.metrics import get_metrics_service
+from app.modules.research.agents.planning import ResearchPlanningAgent
+from app.modules.research.agents.refinement import QueryRefinementAgent
+from app.modules.research.agents.structured_llm import StructuredLLMRunner
+from app.modules.research.agents.sufficiency import EvidenceSufficiencyAgent
+from app.modules.research.agents.synthesis import ResearchSynthesisAgent
+from app.modules.research.validation.citation_verifier import CitationVerifier
+from app.modules.research.workflow.graph import build_research_workflow_graph
+from app.modules.research.workflow.nodes import AgenticWorkflowDependencies
+from app.modules.research.workflow.state import (
+    AgenticResearchState,
+    WorkflowTerminalOutcome,
+    WorkflowTokenUsage,
+    build_initial_state,
+)
+from app.modules.retrieval.service.service import RetrievalService
+from app.modules.validation.service.service import ValidationService
+from app.observability.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class AgenticWorkflowResult:
+    """Inspectable result emitted once a bounded LangGraph workflow completes."""
+
+    terminal_outcome: WorkflowTerminalOutcome
+    state: AgenticResearchState
+    token_usage: WorkflowTokenUsage
+    persisted_artifact_ids: dict[str, str]
+    failure_reason: str | None
+    error_message: str | None
+    duration_seconds: float
+
+
+def build_default_workflow_dependencies(
+    *,
+    llm_provider: BaseLLMProvider,
+    retrieval_service: RetrievalService,
+    session_factory: Any,
+    ownership: Any = None,
+    guard_fn: Any = None,
+) -> AgenticWorkflowDependencies:
+    """Wire existing Resyntha services and configured bounds into workflow dependencies."""
+    settings = get_settings()
+    runner = StructuredLLMRunner(
+        provider=llm_provider,
+        max_retries=settings.AGENTIC_STRUCTURED_OUTPUT_RETRIES,
+        timeout_seconds=settings.AGENTIC_MODEL_TIMEOUT_SECONDS,
+        temperature=settings.LLM_TEMPERATURE,
+        max_tokens=settings.LLM_MAX_TOKENS,
+    )
+    providers = tuple(parse_retrieval_providers(settings.RETRIEVAL_PROVIDERS)) or (
+        "semantic_scholar",
+        "openalex",
+        "arxiv",
+    )
+    return AgenticWorkflowDependencies(
+        planning_agent=ResearchPlanningAgent(
+            runner,
+            max_queries=settings.AGENTIC_MAX_SEARCH_QUERIES,
+            providers=providers,
+        ),
+        sufficiency_agent=EvidenceSufficiencyAgent(runner),
+        refinement_agent=QueryRefinementAgent(runner),
+        synthesis_agent=ResearchSynthesisAgent(runner),
+        citation_verifier=CitationVerifier(),
+        retrieval_service=retrieval_service,
+        validation_service=ValidationService(),
+        session_factory=session_factory,
+        ownership=ownership,
+        guard_fn=guard_fn,
+        max_search_queries=settings.AGENTIC_MAX_SEARCH_QUERIES,
+    )
+
+
+class AgenticWorkflowExecutor:
+    """Executes one bounded LangGraph research run with hard iteration/recursion caps."""
+
+    def __init__(self, deps: AgenticWorkflowDependencies) -> None:
+        self._deps = deps
+        self._compiled = build_research_workflow_graph(deps)
+
+    async def run(
+        self,
+        *,
+        investigation_id: uuid.UUID,
+        research_question: str,
+        execution_id: uuid.UUID | None = None,
+        ownership_version: int = 0,
+        owner_token: str | None = None,
+        attempt_number: int = 1,
+        paper_limit: int = 10,
+        max_total_papers: int = 30,
+        max_refinements: int = 2,
+    ) -> AgenticWorkflowResult:
+        """Compile-invoke the workflow and emit validated result + metrics."""
+        initial_state = build_initial_state(
+            investigation_id=investigation_id,
+            research_question=research_question,
+            execution_id=execution_id,
+            ownership_version=ownership_version,
+            owner_token=owner_token,
+            attempt_number=attempt_number,
+            paper_limit=paper_limit,
+            max_total_papers=max_total_papers,
+            max_refinements=max_refinements,
+        )
+
+        # Defense-in-depth LangGraph step limit consistent with actual node topology:
+        # 1 plan + (max_refinements + 1) * discover/suff + max_refinements * refine + 3 finish
+        max_steps = max(20, 8 + (max_refinements * 4))
+        start = time.monotonic()
+        logger.info(
+            "agentic_workflow_started",
+            execution_id=str(execution_id) if execution_id else None,
+            investigation_id=str(investigation_id),
+            max_refinements=max_refinements,
+            paper_limit=paper_limit,
+            recursion_limit=max_steps,
+        )
+
+        final_raw = await self._compiled.ainvoke(
+            initial_state,
+            config={"recursion_limit": max_steps},
+        )
+        duration = round(time.monotonic() - start, 3)
+
+        outcome = WorkflowTerminalOutcome(
+            final_raw.get("terminal_outcome") or WorkflowTerminalOutcome.FAILED.value
+        )
+        usage = WorkflowTokenUsage.model_validate(final_raw.get("token_usage") or {})
+
+        get_metrics_service().workflow_runs_total.inc(
+            workflow_mode="agentic",
+            outcome=outcome.value,
+        )
+
+        logger.info(
+            "agentic_workflow_finished",
+            execution_id=str(execution_id) if execution_id else None,
+            investigation_id=str(investigation_id),
+            terminal_outcome=outcome.value,
+            duration_seconds=duration,
+            total_tokens=usage.total_tokens,
+            model_calls=usage.model_calls,
+            refinement_iteration=final_raw.get("refinement_iteration", 0),
+        )
+        return AgenticWorkflowResult(
+            terminal_outcome=outcome,
+            state=final_raw,  # type: ignore[arg-type]
+            token_usage=usage,
+            persisted_artifact_ids=dict(final_raw.get("persisted_artifact_ids") or {}),
+            failure_reason=final_raw.get("failure_reason"),
+            error_message=final_raw.get("error_message"),
+            duration_seconds=duration,
+        )

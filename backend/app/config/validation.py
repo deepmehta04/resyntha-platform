@@ -130,6 +130,30 @@ def validate_settings(settings: Settings) -> None:
     if settings.PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS <= 0:
         errors.append("PENDING_EXECUTION_MAX_RECOVERY_ATTEMPTS must be greater than 0")
 
+    # --- Research workflow settings ---
+    if settings.RESEARCH_WORKFLOW_MODE not in ("legacy", "agentic"):
+        errors.append(
+            f"RESEARCH_WORKFLOW_MODE '{settings.RESEARCH_WORKFLOW_MODE}' is not supported; "
+            "supported: 'legacy', 'agentic'"
+        )
+    if not (0 <= settings.AGENTIC_MAX_REFINEMENT_ITERATIONS <= 5):
+        errors.append("AGENTIC_MAX_REFINEMENT_ITERATIONS must be between 0 and 5")
+    if not (1 <= settings.AGENTIC_MAX_PAPERS_PER_ITERATION <= 100):
+        errors.append("AGENTIC_MAX_PAPERS_PER_ITERATION must be between 1 and 100")
+    if (
+        settings.AGENTIC_MAX_TOTAL_PAPERS < settings.AGENTIC_MAX_PAPERS_PER_ITERATION
+        or settings.AGENTIC_MAX_TOTAL_PAPERS > 200
+    ):
+        errors.append(
+            "AGENTIC_MAX_TOTAL_PAPERS must be between AGENTIC_MAX_PAPERS_PER_ITERATION and 200"
+        )
+    if not (1 <= settings.AGENTIC_MAX_SEARCH_QUERIES <= 10):
+        errors.append("AGENTIC_MAX_SEARCH_QUERIES must be between 1 and 10")
+    if not (1 <= settings.AGENTIC_STRUCTURED_OUTPUT_RETRIES <= 5):
+        errors.append("AGENTIC_STRUCTURED_OUTPUT_RETRIES must be between 1 and 5")
+    if settings.AGENTIC_MODEL_TIMEOUT_SECONDS <= 0:
+        errors.append("AGENTIC_MODEL_TIMEOUT_SECONDS must be greater than 0")
+
     # --- Request size limits ---
     if settings.MAX_REQUEST_SIZE <= 0:
         errors.append("MAX_REQUEST_SIZE must be greater than 0")

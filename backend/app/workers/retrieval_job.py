@@ -12,6 +12,7 @@ import uuid
 from datetime import UTC, datetime
 
 from arq import Retry
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,6 +23,7 @@ from app.cache.keys import all_investigation_pattern
 from app.config import get_settings
 from app.core.context import WorkerContext, clear_worker_context, set_worker_context
 from app.core.llm import ProviderFactory
+from app.core.llm.exceptions import LLMParsingError
 from app.database.session import SessionLocal, session_scope
 from app.modules.analysis.service.service import AnalysisService
 from app.modules.artifact.service.service import ArtifactService
@@ -63,6 +65,11 @@ from app.modules.investigation.timeline.models import (
 from app.modules.investigation.timeline.service import TimelineService
 from app.modules.paper.repository.repository import PaperRepository
 from app.modules.paper.service.service import PaperService
+from app.modules.research.workflow import (
+    AgenticWorkflowExecutor,
+    WorkflowTerminalOutcome,
+    build_default_workflow_dependencies,
+)
 from app.modules.retrieval.service.service import RetrievalService
 from app.modules.validation.service.service import ValidationService
 from app.observability.logger import get_logger
@@ -540,7 +547,153 @@ async def retrieval_job(
             ownership=ownership,
         )
 
-        # ── Build pipeline & start heartbeat ─────────────────────
+        # ── Build pipeline / workflow & start heartbeat ──────────
+        workflow_mode = settings.RESEARCH_WORKFLOW_MODE
+        if workflow_mode not in ("legacy", "agentic"):
+            raise PipelineException(
+                f"Unsupported RESEARCH_WORKFLOW_MODE: {workflow_mode!r}; "
+                "expected 'legacy' or 'agentic'"
+            )
+
+        def _guard_execution() -> None:
+            if ownership_lost_event.is_set():
+                raise StaleOwnershipError(
+                    execution_id,
+                    owner_token=ownership.owner_token,
+                    expected_version=ownership.ownership_version,
+                    reason="heartbeat_lost",
+                )
+            with session_scope() as guard_db:
+                if is_execution_cancelled(guard_db, execution_id):
+                    raise ExecutionCancelledError(execution_id)
+                verify_owned_execution_for_write(guard_db, ownership)
+
+        heartbeat_task = asyncio.create_task(
+            _lease_heartbeat_loop(
+                ownership,
+                interval_seconds=settings.WORKER_HEARTBEAT_INTERVAL_SECONDS,
+                lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
+                ownership_lost_event=ownership_lost_event,
+            )
+        )
+
+        start = datetime.now(UTC)
+        lost_wait_task = asyncio.create_task(ownership_lost_event.wait())
+
+        if workflow_mode == "agentic":
+            # Do not hold any synchronous Session across async LLM/LangGraph nodes.
+            session.close()
+            agentic_deps = build_default_workflow_dependencies(
+                llm_provider=llm_provider,
+                retrieval_service=retrieval_service,
+                session_factory=session_scope,
+                ownership=ownership,
+                guard_fn=_guard_execution,
+            )
+            executor = AgenticWorkflowExecutor(agentic_deps)
+            workflow_task = asyncio.create_task(
+                executor.run(
+                    investigation_id=investigation_id,
+                    research_question=query,
+                    execution_id=execution_id,
+                    ownership_version=ownership.ownership_version,
+                    owner_token=ownership.owner_token,
+                    attempt_number=ownership.attempt_number,
+                    paper_limit=min(paper_limit, settings.AGENTIC_MAX_PAPERS_PER_ITERATION),
+                    max_total_papers=settings.AGENTIC_MAX_TOTAL_PAPERS,
+                    max_refinements=settings.AGENTIC_MAX_REFINEMENT_ITERATIONS,
+                )
+            )
+            done, pending = await asyncio.wait(
+                {workflow_task, lost_wait_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if lost_wait_task in done and workflow_task in pending:
+                workflow_task.cancel()
+                try:
+                    await workflow_task
+                except asyncio.CancelledError:
+                    pass
+                raise StaleOwnershipError(
+                    execution_id,
+                    owner_token=ownership.owner_token,
+                    expected_version=ownership.ownership_version,
+                    reason="heartbeat_lost_during_workflow",
+                )
+            lost_wait_task.cancel()
+            try:
+                await lost_wait_task
+            except asyncio.CancelledError:
+                pass
+
+            workflow_result = await workflow_task
+            elapsed = (datetime.now(UTC) - start).total_seconds()
+            agentic_meta = {
+                "workflow_mode": "agentic",
+                "terminal_outcome": workflow_result.terminal_outcome.value,
+                "token_usage": workflow_result.token_usage.model_dump(),
+                "persisted_artifact_ids": workflow_result.persisted_artifact_ids,
+                "refinement_iteration": workflow_result.state.get("refinement_iteration", 0),
+                "paper_count": len(workflow_result.state.get("paper_ids") or []),
+            }
+
+            session = SessionLocal()
+            if workflow_result.terminal_outcome in (
+                WorkflowTerminalOutcome.VALIDATION_FAILED,
+                WorkflowTerminalOutcome.FAILED,
+            ):
+                _finalize_execution(
+                    session,
+                    execution_id,
+                    investigation_id,
+                    ExecutionStatus.FAILED,
+                    message=workflow_result.error_message or "Agentic research workflow failed",
+                    extra_metadata={
+                        **agentic_meta,
+                        "failure_reason": (
+                            workflow_result.failure_reason or "agentic_workflow_failed"
+                        ),
+                        "error": workflow_result.error_message or "Agentic workflow failed",
+                    },
+                    ownership=ownership,
+                )
+                _metrics.worker_jobs_failed_total.inc()
+                _metrics.investigation_failed_total.inc()
+                return None
+
+            insufficient = (
+                workflow_result.terminal_outcome == WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE
+            )
+            _finalize_execution(
+                session,
+                execution_id,
+                investigation_id,
+                ExecutionStatus.COMPLETED,
+                message=(
+                    "Investigation completed with insufficient evidence after bounded refinement"
+                    if insufficient
+                    else "Agentic research workflow completed"
+                ),
+                extra_metadata={
+                    **agentic_meta,
+                    "insufficient_evidence": insufficient,
+                },
+                ownership=ownership,
+            )
+
+            asyncio.create_task(_generate_embeddings_background(investigation_id))
+
+            cache = CacheService()
+            deleted = await cache.delete_pattern(all_investigation_pattern(inv_id))
+            if deleted:
+                _metrics.worker_cache_invalidations_total.inc(amount=deleted)
+
+            _metrics.worker_jobs_completed_total.inc()
+            _metrics.investigation_completed_total.inc()
+            _metrics.investigation_pipeline_duration_seconds.observe(elapsed)
+            return None
+
+        # ── Legacy 9-stage deterministic pipeline ────────────────
         context = PipelineContext(
             investigation_id=investigation_id,
             execution_id=execution_id,
@@ -565,32 +718,8 @@ async def retrieval_job(
             paper_repository=paper_repository,
         )
 
-        def _guard_execution() -> None:
-            if ownership_lost_event.is_set():
-                raise StaleOwnershipError(
-                    execution_id,
-                    owner_token=ownership.owner_token,
-                    expected_version=ownership.ownership_version,
-                    reason="heartbeat_lost",
-                )
-            with session_scope() as guard_db:
-                if is_execution_cancelled(guard_db, execution_id):
-                    raise ExecutionCancelledError(execution_id)
-                verify_owned_execution_for_write(guard_db, ownership)
-
-        heartbeat_task = asyncio.create_task(
-            _lease_heartbeat_loop(
-                ownership,
-                interval_seconds=settings.WORKER_HEARTBEAT_INTERVAL_SECONDS,
-                lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
-                ownership_lost_event=ownership_lost_event,
-            )
-        )
-
         # ── Execute (cancel pipeline immediately if lease is lost) ─
-        start = datetime.now(UTC)
         pipeline_task = asyncio.create_task(definition.run(context, guard_fn=_guard_execution))
-        lost_wait_task = asyncio.create_task(ownership_lost_event.wait())
         done, pending = await asyncio.wait(
             {pipeline_task, lost_wait_task},
             return_when=asyncio.FIRST_COMPLETED,
@@ -734,6 +863,36 @@ async def retrieval_job(
             session.rollback()
         except Exception:
             logger.exception("failed_to_finalize_pipeline_error", execution_id=exec_id)
+        _metrics.worker_jobs_failed_total.inc()
+        _metrics.investigation_failed_total.inc()
+        return None
+
+    except (ValidationError, LLMParsingError) as exc:
+        session.rollback()
+        logger.error(
+            "retrieval_job_structured_output_invalid",
+            execution_id=exec_id,
+            investigation_id=inv_id,
+            error_type=type(exc).__name__,
+        )
+        try:
+            err_msg = f"Invalid structured LLM output: {type(exc).__name__}"
+            _finalize_execution(
+                session,
+                execution_id,
+                investigation_id,
+                ExecutionStatus.FAILED,
+                message=err_msg,
+                extra_metadata={
+                    "failure_reason": "invalid_structured_output",
+                    "error": err_msg,
+                },
+                ownership=ownership,
+            )
+        except (StaleOwnershipError, ExecutionCancelledError):
+            session.rollback()
+        except Exception:
+            logger.exception("failed_to_finalize_structured_output_error", execution_id=exec_id)
         _metrics.worker_jobs_failed_total.inc()
         _metrics.investigation_failed_total.inc()
         return None
