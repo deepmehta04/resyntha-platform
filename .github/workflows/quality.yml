@@ -28,11 +28,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install pip-audit (backend only)
+      - name: Install dependencies for pip-audit (backend only)
         if: matrix.component == 'backend'
         run: |
-          python -m pip install --upgrade pip
-          pip install pip-audit
+          python -m pip install --upgrade "pip>=26.0"
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -c constraints.txt ".[dev,embeddings]"
 
       - name: Run pip-audit
         if: matrix.component == 'backend'

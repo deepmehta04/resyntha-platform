@@ -8,12 +8,15 @@ is called from an async context.
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
 from app.modules.copilot.embeddings.base import EmbeddingProvider
 from app.observability.logger import get_logger
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 logger = get_logger(__name__)
 
@@ -59,6 +62,13 @@ class SentenceTransformerProvider(EmbeddingProvider):
 
     def _get_model(self) -> SentenceTransformer:
         if self._model is None:
+            try:
+                from sentence_transformers import SentenceTransformer
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Local embeddings require the optional 'embeddings' extra: "
+                    "pip install 'resyntha[embeddings]'"
+                ) from exc
             logger.info("loading_embedding_model", model=self._model_name)
             self._model = SentenceTransformer(self._model_name, trust_remote_code=True)
             self._dim = self._model.get_sentence_embedding_dimension()
