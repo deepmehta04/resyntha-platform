@@ -45,5 +45,6 @@ Inspection of Resyntha's Render build and container setup revealed five producti
 
 ## Consequences
 
-- **Positive:** Prevents silent GPU wheel downloads on Render/Linux, eliminates broken `1215-byte` empty wheels, prevents worker startup ahead of schema migrations in Compose, surfaces unmigrated databases as `503 not_ready` without breaking `/live`, and prevents shipping broken `PENDING_BACKEND_URL` frontends.
-- **Unverified / Host Limitation:** Actual Docker image size reduction and Linux build timing could not be measured locally because no Docker daemon is installed/running on the host (`/Users/deepmehta/.docker/run/docker.sock` missing). Verification of container build metrics must be observed in CI/Render build logs.
+- **Positive:** Reduced Linux image size from `12.9 GB` to `2.16 GB` (`cpu-default`) or `529 MB` (`lean`), eliminated broken `1215-byte` empty wheels, verified Compose `migrate` ordering and failed-migration gating, fixed missing `/nonexistent` Hugging Face cache home by defaulting `HOME=/tmp` and `HF_HOME=/tmp/hf_home`, verified `/api/v1/ready` `503` isolation under DB/Redis outages without impacting `/live`, and prevented relative `/api/v1` misconfiguration on Vercel.
+- **Render Sizing Constraint:** Measured peak RSS for `cpu-default` (`557.4 MB`) exceeds `512 MB` Starter instances; `512 MB` Render services must run `lean` (`INSTALL_EMBEDDINGS=false`, `EMBEDDING_PROVIDER=none`), while `cpu-default` requires `>= 2 GB` RAM.
+- **Architecture Note:** Docker image sizes and builds were measured on `Docker Desktop 29.8.2` (`linux/arm64`); `linux/amd64` Render build sizes should be logged on first deploy.
