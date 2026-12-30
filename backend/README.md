@@ -147,6 +147,7 @@ Enqueue from any async context:
 
 ```python
 from app.workers.worker import enqueue_retrieval
+
 await enqueue_retrieval(execution_id, investigation_id, query, paper_limit)
 ```
 
