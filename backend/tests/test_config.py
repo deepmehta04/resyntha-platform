@@ -307,6 +307,7 @@ class TestSettingsValidation:
         assert "pool_size" in pg_kwargs
         assert "max_overflow" in pg_kwargs
         assert pg_kwargs["pool_pre_ping"] is True
+        assert pg_kwargs["connect_args"] == {"connect_timeout": 5}
 
 
 class TestParseRetrievalProviders:

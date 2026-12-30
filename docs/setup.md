@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **Python** >= 3.12
-- **Node.js** >= 22
+- **Node.js** >= 22.13 (LTS `22.13+`, `24.x`, or `>=26.0`)
 - **PostgreSQL** >= 15
 - **Redis** >= 7
 - **Docker** (optional, for containerized setup)

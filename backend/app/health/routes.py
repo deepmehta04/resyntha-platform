@@ -55,41 +55,19 @@ async def liveness() -> LivenessResponse:
 async def readiness(response: Response) -> ReadinessResponse:
     """Return readiness status for all application dependencies.
 
-    Checks database, Redis, LLM configuration, embedding provider,
-    and worker connectivity.  Returns HTTP 200 when all required
-    dependencies are healthy, HTTP 503 otherwise.
+    Checks database connectivity, migration schema readiness, Redis, LLM
+    configuration, embedding provider, and worker connectivity under a single
+    bounded deadline. Returns HTTP 200 when all required dependencies are
+    healthy, HTTP 503 otherwise.
     """
-    db_health = await health_service.check_database()
-    redis_health = await health_service.check_redis()
-    llm_health = await health_service.check_llm()
-    embedding_health = await health_service.check_embedding_provider()
-    worker_health = await health_service.check_worker()
-
-    components = {
-        "database": db_health,
-        "redis": redis_health,
-        "llm": llm_health,
-        "embedding": embedding_health,
-        "worker": worker_health,
-    }
-
-    all_healthy = all(
-        comp.status == "healthy"
-        or (comp.status == "configured" and name in ("llm",))
-        or (comp.status == "disabled" and name in ("worker",))
-        for name, comp in components.items()
-    )
+    all_healthy, components = await health_service.check_readiness()
 
     if all_healthy:
         return ReadinessResponse(status="ready", components=components)
 
     response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     for name, comp in components.items():
-        if (
-            comp.status != "healthy"
-            and not (comp.status == "configured" and name == "llm")
-            and not (comp.status == "disabled" and name == "worker")
-        ):
+        if not health_service.is_component_acceptable(name, comp):
             logger.warning(
                 "readiness_failure",
                 component=name,

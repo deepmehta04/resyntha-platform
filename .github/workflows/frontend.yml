@@ -2,21 +2,54 @@ name: Frontend CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend.yml"
+      - "docker-compose.yml"
   pull_request:
-    paths:
-      - "frontend/**"
-      - ".github/workflows/frontend.yml"
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+    steps:
+      - name: Checkout history for path detection
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect frontend-relevant changes
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags origin "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          if echo "$changed" | grep -qE '^(frontend/|\.github/workflows/frontend\.yml|docker-compose\.yml)'; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: changes
+    if: needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: ["20", "22"]
+        node-version: ["22"]
       fail-fast: false
 
     defaults:
@@ -47,6 +80,8 @@ jobs:
         run: npx vitest run --coverage
 
       - name: Build (Vite only)
+        env:
+          VITE_API_URL: /api/v1
         run: npx vite build
 
       - name: Upload coverage artifact
@@ -55,3 +90,35 @@ jobs:
           name: coverage-frontend-${{ matrix.node-version }}
           path: frontend/coverage/
           if-no-files-found: warn
+
+  required-frontend:
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate frontend workflow outcome
+        run: |
+          changes_res="${{ needs.changes.result }}"
+          should_run="${{ needs.changes.outputs.should_run }}"
+          if [ "$changes_res" != "success" ]; then
+            echo "Frontend change detection did not succeed (status=$changes_res)" >&2
+            exit 1
+          fi
+          case "$should_run" in
+            true)
+              if [ "${{ needs.test.result }}" != "success" ]; then
+                echo "Required frontend job did not succeed (status=${{ needs.test.result }}, should_run=$should_run)" >&2
+                exit 1
+              fi
+              ;;
+            false)
+              case "${{ needs.test.result }}" in
+                skipped|success) ;;
+                *) echo "Frontend job did not cleanly skip (status=${{ needs.test.result }}, should_run=$should_run)" >&2; exit 1 ;;
+              esac
+              ;;
+            *)
+              echo "Invalid changes.should_run output: '$should_run'" >&2
+              exit 1
+              ;;
+          esac

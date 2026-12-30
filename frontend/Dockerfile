@@ -8,8 +8,10 @@ RUN npm ci
 
 COPY . .
 
-ARG VITE_API_URL=""
+ARG VITE_API_URL="/api/v1"
 ENV VITE_API_URL=${VITE_API_URL}
+
+RUN test -n "$VITE_API_URL" && test "$VITE_API_URL" != "PENDING_BACKEND_URL"
 
 RUN npm run build
 

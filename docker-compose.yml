@@ -39,6 +39,21 @@ services:
     networks:
       - resyntha
 
+  migrate:
+    build:
+      context: ./backend
+    image: resyntha-backend
+    container_name: resyntha-migrate
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - ./backend/.env.docker
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - resyntha
+
   backend:
     build:
       context: ./backend
@@ -60,10 +75,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; exit(0) if urllib.request.urlopen('http://localhost:8000/api/v1/live').status == 200 else exit(1)"]
       interval: 30s
-      timeout: 10s
+      timeout: 12s
       start_period: 60s
       retries: 3
     networks:
@@ -89,6 +106,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 30s

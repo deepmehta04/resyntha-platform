@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from app.config import get_settings
 from app.database.session import engine
+from app.health.service import shutdown_probe_executor
 from app.infrastructure.redis import close_redis
 from app.observability.logger import get_logger
 
@@ -22,6 +23,7 @@ async def shutdown_services() -> None:
         await close_redis()
         logger.info("redis_disconnected")
 
+    shutdown_probe_executor()
     engine.dispose()
     logger.info("database_pool_disposed")
 

@@ -7,6 +7,7 @@ import uuid
 
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.modules.artifact.domain.models import ArtifactType
 from app.modules.artifact.repository.repository import ArtifactRepository
 from app.modules.copilot.chunking.pipeline import ChunkingPipeline
@@ -45,8 +46,11 @@ class EmbeddingLifecycle:
         self._chunker = ChunkingPipeline()
         if embedder is not None:
             self._embedder = embedder
+            self._enabled = True
         else:
-            self._embedder = create_embedding_provider("local")
+            provider_name = get_settings().EMBEDDING_PROVIDER
+            self._enabled = provider_name != "none"
+            self._embedder = create_embedding_provider(provider_name)
 
     def generate_for_investigation(
         self,
@@ -69,6 +73,10 @@ class EmbeddingLifecycle:
             "duration_ms": 0.0,
             "errors": [],
         }
+
+        if not self._enabled:
+            stats["duration_ms"] = (time.perf_counter() - start) * 1000
+            return stats
 
         artifacts = self._artifact_repo.list_by_investigation(investigation_id)
         ready_artifacts = [

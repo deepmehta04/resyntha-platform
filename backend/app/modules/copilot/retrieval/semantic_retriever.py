@@ -96,7 +96,7 @@ class SemanticRetriever:
         if embedder is not None:
             self._embedder = embedder
         else:
-            self._embedder = create_embedding_provider("local")
+            self._embedder = create_embedding_provider()
 
     def retrieve(
         self,

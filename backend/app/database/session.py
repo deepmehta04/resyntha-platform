@@ -30,6 +30,7 @@ def build_engine_kwargs(settings: Settings) -> dict[str, Any]:
         "pool_timeout": settings.DB_POOL_TIMEOUT,
         "pool_recycle": settings.DB_POOL_RECYCLE,
         "pool_pre_ping": True,
+        "connect_args": {"connect_timeout": 5},
     }
 
 
