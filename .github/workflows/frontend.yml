@@ -6,11 +6,9 @@ on:
     paths:
       - "frontend/**"
       - ".github/workflows/frontend.yml"
+      - "docker-compose.yml"
   pull_request:
     branches: [main]
-    paths:
-      - "frontend/**"
-      - ".github/workflows/frontend.yml"
 
 permissions:
   contents: read
@@ -20,11 +18,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+    steps:
+      - name: Checkout history for path detection
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect frontend-relevant changes
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          if echo "$changed" | grep -qE '^(frontend/|\.github/workflows/frontend\.yml|docker-compose\.yml)'; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: changes
+    if: needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: ["20", "22"]
+        node-version: ["22"]
       fail-fast: false
 
     defaults:
@@ -65,3 +89,17 @@ jobs:
           name: coverage-frontend-${{ matrix.node-version }}
           path: frontend/coverage/
           if-no-files-found: warn
+
+  required-frontend:
+    needs: [changes, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate frontend workflow outcome
+        run: |
+          for res in "${{ needs.changes.result }}" "${{ needs.test.result }}"; do
+            case "$res" in
+              success|skipped) ;;
+              *) echo "Required frontend job did not pass (status=$res)" >&2; exit 1 ;;
+            esac
+          done
