@@ -55,6 +55,8 @@ RUN chmod +x /usr/local/bin/resyntha-entrypoint && \
     chown -R appuser:appuser /app
 
 ENV PATH="/venv/bin:$PATH" \
+    HOME=/tmp \
+    HF_HOME=/tmp/hf_home \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
