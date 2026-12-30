@@ -18,8 +18,11 @@ function read(key: string, fallback?: string): string | undefined {
   // process.env for parity.
   const fromVite = (import.meta as ImportMeta).env?.[key];
   if (typeof fromVite === "string" && fromVite.length > 0) return fromVite;
-  if (typeof process !== "undefined" && process.env?.[key]) {
-    return process.env[key];
+  const maybeProcess = (
+    globalThis as { process?: { env?: Record<string, string | undefined> } }
+  ).process;
+  if (maybeProcess?.env?.[key]) {
+    return maybeProcess.env[key];
   }
   return fallback;
 }
