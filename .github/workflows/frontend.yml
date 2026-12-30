@@ -35,6 +35,7 @@ jobs:
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          git fetch --no-tags origin "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
           changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           if echo "$changed" | grep -qE '^(frontend/|\.github/workflows/frontend\.yml|docker-compose\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
@@ -97,9 +98,27 @@ jobs:
     steps:
       - name: Evaluate frontend workflow outcome
         run: |
-          for res in "${{ needs.changes.result }}" "${{ needs.test.result }}"; do
-            case "$res" in
-              success|skipped) ;;
-              *) echo "Required frontend job did not pass (status=$res)" >&2; exit 1 ;;
-            esac
-          done
+          changes_res="${{ needs.changes.result }}"
+          should_run="${{ needs.changes.outputs.should_run }}"
+          if [ "$changes_res" != "success" ]; then
+            echo "Frontend change detection did not succeed (status=$changes_res)" >&2
+            exit 1
+          fi
+          case "$should_run" in
+            true)
+              if [ "${{ needs.test.result }}" != "success" ]; then
+                echo "Required frontend job did not succeed (status=${{ needs.test.result }}, should_run=$should_run)" >&2
+                exit 1
+              fi
+              ;;
+            false)
+              case "${{ needs.test.result }}" in
+                skipped|success) ;;
+                *) echo "Frontend job did not cleanly skip (status=${{ needs.test.result }}, should_run=$should_run)" >&2; exit 1 ;;
+              esac
+              ;;
+            *)
+              echo "Invalid changes.should_run output: '$should_run'" >&2
+              exit 1
+              ;;
+          esac

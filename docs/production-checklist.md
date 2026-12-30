@@ -106,7 +106,7 @@ Review and adjust:
 ## CI/CD
 
 - [ ] Backend CI passes (Python 3.12 with `constraints.txt`)
-- [ ] Frontend CI passes (Node >= 22.12 baseline)
+- [ ] Frontend CI passes (Node `^22.13.0 || ^24.0.0 || >=26.0.0` baseline)
 - [ ] Quality checks pass (pip-audit, npm audit, gitleaks)
 - [ ] CI runs on every push and PR
 - [ ] CI blocks merge on failure (branch protection rules)
