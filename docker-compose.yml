@@ -80,7 +80,7 @@ services:
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; exit(0) if urllib.request.urlopen('http://localhost:8000/api/v1/live').status == 200 else exit(1)"]
       interval: 30s
-      timeout: 10s
+      timeout: 12s
       start_period: 60s
       retries: 3
     networks:

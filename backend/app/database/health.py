@@ -37,7 +37,9 @@ def _resolve_alembic_paths() -> tuple[Path, Path] | None:
 def check_database() -> bool:
     """Return ``True`` if the database is reachable, ``False`` otherwise."""
     try:
-        with engine.connect() as conn:
+        with engine.connect() as conn, conn.begin():
+            if conn.dialect.name == "postgresql":
+                conn.execute(text("SET LOCAL statement_timeout = 5000"))
             conn.execute(text("SELECT 1"))
         return True
     except Exception:  # noqa: BLE001
@@ -62,7 +64,9 @@ def check_database_schema() -> tuple[bool, str | None]:
     expected_heads = tuple(sorted(ScriptDirectory.from_config(cfg).get_heads()))
 
     try:
-        with engine.connect() as conn:
+        with engine.connect() as conn, conn.begin():
+            if conn.dialect.name == "postgresql":
+                conn.execute(text("SET LOCAL statement_timeout = 5000"))
             dialect = conn.dialect.name
             has_version_table = inspect(conn).has_table("alembic_version")
             if not has_version_table:

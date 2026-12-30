@@ -79,9 +79,10 @@ External Groq or Hugging Face outages do **not** fail `/api/v1/live`, `/api/v1/h
   - **Reverse-proxy builds (Nginx / Docker)**: `frontend/Dockerfile` defaults `ARG VITE_API_URL=/api/v1` and verifies at build time that `VITE_API_URL` is non-empty and not `PENDING_BACKEND_URL`.
   - **Vercel builds**: `frontend/vercel.json` only serves the Vite SPA (`source: "/((?!api/).*)"`) and does **not** proxy `/api/v1/*` to a backend origin. You must configure an explicit absolute `VITE_API_URL=https://<your-backend-host>/api/v1` in Vercel Project Environment Variables (`resolveApiUrl()` rejects relative `/api/v1` on `*.vercel.app` hosts or when `VITE_DEPLOYMENT_TARGET=vercel`), and set backend `CORS_ORIGINS=https://<your-vercel-domain>` and `TRUSTED_HOSTS=<your-backend-host>`.
 - **Timeouts across layers:**
-  - PostgreSQL TCP/TLS connect (`connect_args.connect_timeout`): `5s` (`app/database/session.py`)
-  - Redis connect & socket read (`socket_connect_timeout`, `socket_timeout`): `5.0s` (`app/infrastructure/redis/client.py`)
-  - Readiness probe timeout (`HEALTH_CHECK_TIMEOUT_SECONDS`): `8.0s` (accommodates Neon cold connection + schema checks measured at `5.92s`, returning `503` within `~5–10s` during DB/Redis pauses without affecting `/api/v1/live`)
+  - PostgreSQL TCP/TLS connect (`connect_args.connect_timeout`): `5s` (`app/database/session.py`); PostgreSQL health-check transaction `SET LOCAL statement_timeout`: `5000ms` (`app/database/health.py`)
+  - Redis connect & socket read (`socket_connect_timeout`, `socket_timeout`): `5.0s` (`app/infrastructure/redis/client.py`), with a single Redis `PING` shared between `redis` and `worker` checks in `check_readiness()`
+  - Overall readiness deadline (`HEALTH_CHECK_TIMEOUT_SECONDS`): `8.0s` running the `database` -> `schema` branch and `redis` branch concurrently under one bounded deadline (accommodates Neon cold connection + schema checks measured at `5.92s`, returning `503` within `<= 8.0s` under combined dependency stalls without affecting `/api/v1/live`)
+  - Docker container `HEALTHCHECK` timeout: `12s` (`backend/Dockerfile`, `docker-compose.yml`), exceeding `HEALTH_CHECK_TIMEOUT_SECONDS=8.0s` with `4s` headroom
   - General API timeout (`REQUEST_TIMEOUT_SECONDS`): `30.0s`; SSE idle watchdog (`STREAM_IDLE_TIMEOUT_SECONDS`): `120.0s` (Nginx `proxy_read_timeout 150s`); SSE overall deadline (`STREAM_OVERALL_TIMEOUT_SECONDS`): `300.0s`
 - **SSE streaming (`POST /api/v1/investigations/{id}/copilot/chat/stream`)**:
   - Frontend sends `Authorization: Bearer <token>` explicitly in `fetch` headers when an auth token is present in `useAuthStore` and cancels response streams cleanly on HTTP error or `AbortController` abort.

@@ -56,48 +56,18 @@ async def readiness(response: Response) -> ReadinessResponse:
     """Return readiness status for all application dependencies.
 
     Checks database connectivity, migration schema readiness, Redis, LLM
-    configuration, embedding provider, and worker connectivity. Returns HTTP
-    200 when all required dependencies are healthy, HTTP 503 otherwise.
+    configuration, embedding provider, and worker connectivity under a single
+    bounded deadline. Returns HTTP 200 when all required dependencies are
+    healthy, HTTP 503 otherwise.
     """
-    db_health = await health_service.check_database()
-    if db_health.status == "healthy":
-        schema_health = await health_service.check_schema()
-    else:
-        schema_health = health_service.ComponentHealth(
-            status="unhealthy",
-            reason="database unavailable",
-        )
-    redis_health = await health_service.check_redis()
-    llm_health = await health_service.check_llm()
-    embedding_health = await health_service.check_embedding_provider()
-    worker_health = await health_service.check_worker()
-
-    components = {
-        "database": db_health,
-        "schema": schema_health,
-        "redis": redis_health,
-        "llm": llm_health,
-        "embedding": embedding_health,
-        "worker": worker_health,
-    }
-
-    def _is_acceptable(name: str, comp: health_service.ComponentHealth) -> bool:
-        if comp.status == "healthy":
-            return True
-        if name == "llm" and comp.status == "configured":
-            return True
-        if name in ("worker", "embedding") and comp.status == "disabled":
-            return True
-        return False
-
-    all_healthy = all(_is_acceptable(name, comp) for name, comp in components.items())
+    all_healthy, components = await health_service.check_readiness()
 
     if all_healthy:
         return ReadinessResponse(status="ready", components=components)
 
     response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     for name, comp in components.items():
-        if not _is_acceptable(name, comp):
+        if not health_service.is_component_acceptable(name, comp):
             logger.warning(
                 "readiness_failure",
                 component=name,
