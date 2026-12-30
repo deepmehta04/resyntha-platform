@@ -8,10 +8,12 @@ into an overall status.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import time
 
 from app.config import get_settings
 from app.database.health import check_database as _check_db
+from app.database.health import check_database_schema as _check_schema
 from app.infrastructure.redis.health import check_redis as _check_redis
 from app.observability.logger import get_logger
 
@@ -51,24 +53,48 @@ def get_uptime() -> str:
 
 
 async def check_database() -> ComponentHealth:
-    """Check PostgreSQL / SQLite connectivity."""
+    """Check PostgreSQL / SQLite connectivity with an explicit probe timeout."""
+    timeout = get_settings().HEALTH_CHECK_TIMEOUT_SECONDS
     try:
-        ok = await asyncio.to_thread(_check_db)
+        ok = await asyncio.wait_for(asyncio.to_thread(_check_db), timeout=timeout)
         if ok:
             return ComponentHealth(status="healthy")
         return ComponentHealth(status="unhealthy", reason="database ping failed")
+    except TimeoutError:
+        logger.warning("health_database_timeout", timeout_seconds=timeout)
+        return ComponentHealth(status="unhealthy", reason="database health check timed out")
     except Exception as exc:
         logger.warning("health_database_failure", error=str(exc))
         return ComponentHealth(status="unhealthy", reason=str(exc))
 
 
-async def check_redis() -> ComponentHealth:
-    """Check Redis connectivity."""
+async def check_schema() -> ComponentHealth:
+    """Verify Alembic migration head matches the live database."""
+    timeout = get_settings().HEALTH_CHECK_TIMEOUT_SECONDS
     try:
-        ok = await _check_redis()
+        ok, reason = await asyncio.wait_for(asyncio.to_thread(_check_schema), timeout=timeout)
+        if ok:
+            return ComponentHealth(status="healthy")
+        return ComponentHealth(status="unhealthy", reason=reason or "schema mismatch")
+    except TimeoutError:
+        logger.warning("health_schema_timeout", timeout_seconds=timeout)
+        return ComponentHealth(status="unhealthy", reason="database schema check timed out")
+    except Exception as exc:
+        logger.warning("health_schema_failure", error=str(exc))
+        return ComponentHealth(status="unhealthy", reason=str(exc))
+
+
+async def check_redis() -> ComponentHealth:
+    """Check Redis connectivity with an explicit probe timeout."""
+    timeout = get_settings().HEALTH_CHECK_TIMEOUT_SECONDS
+    try:
+        ok = await asyncio.wait_for(_check_redis(), timeout=timeout)
         if ok:
             return ComponentHealth(status="healthy")
         return ComponentHealth(status="unhealthy", reason="redis ping failed")
+    except TimeoutError:
+        logger.warning("health_redis_timeout", timeout_seconds=timeout)
+        return ComponentHealth(status="unhealthy", reason="redis health check timed out")
     except Exception as exc:
         logger.warning("health_redis_failure", error=str(exc))
         return ComponentHealth(status="unhealthy", reason=str(exc))
@@ -93,14 +119,21 @@ async def check_llm() -> ComponentHealth:
 
 
 async def check_embedding_provider() -> ComponentHealth:
-    """Check embedding provider configuration (no live call)."""
+    """Check embedding provider configuration and package availability (no model load)."""
     settings = get_settings()
     provider = settings.EMBEDDING_PROVIDER
 
+    if provider == "none":
+        return ComponentHealth(status="disabled", reason="local embeddings disabled")
     if provider != "local":
         return ComponentHealth(
             status="unhealthy",
             reason=f"embedding provider '{provider}' is not supported",
+        )
+    if importlib.util.find_spec("sentence_transformers") is None:
+        return ComponentHealth(
+            status="unhealthy",
+            reason="sentence-transformers is not installed",
         )
     return ComponentHealth(status="healthy")
 

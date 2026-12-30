@@ -14,6 +14,11 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+
 # IDE
 .idea/
 .vscode/

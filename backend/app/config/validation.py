@@ -88,10 +88,10 @@ def validate_settings(settings: Settings) -> None:
             errors.append("OPENAI_API_KEY must be set when LLM_PROVIDER is 'openai' in production")
 
     # --- Embedding provider ---
-    if settings.EMBEDDING_PROVIDER not in ("local",):
+    if settings.EMBEDDING_PROVIDER not in ("local", "none"):
         errors.append(
             f"EMBEDDING_PROVIDER '{settings.EMBEDDING_PROVIDER}' is not supported; "
-            "supported: 'local'"
+            "supported: 'local', 'none'"
         )
 
     # --- Trusted hosts ---
@@ -111,6 +111,8 @@ def validate_settings(settings: Settings) -> None:
     # --- Request timeouts ---
     if settings.REQUEST_TIMEOUT_SECONDS <= 0:
         errors.append("REQUEST_TIMEOUT_SECONDS must be greater than 0")
+    if settings.HEALTH_CHECK_TIMEOUT_SECONDS <= 0:
+        errors.append("HEALTH_CHECK_TIMEOUT_SECONDS must be greater than 0")
     if settings.STREAM_IDLE_TIMEOUT_SECONDS <= 0:
         errors.append("STREAM_IDLE_TIMEOUT_SECONDS must be greater than 0")
     if settings.STREAM_OVERALL_TIMEOUT_SECONDS <= 0:

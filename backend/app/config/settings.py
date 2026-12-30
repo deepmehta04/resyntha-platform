@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = ""
     SECURITY_HEADERS_ENABLED: bool = True
     REQUEST_TIMEOUT_SECONDS: float = 30.0
+    HEALTH_CHECK_TIMEOUT_SECONDS: float = 8.0
     STREAM_IDLE_TIMEOUT_SECONDS: float = 120.0
     STREAM_OVERALL_TIMEOUT_SECONDS: float = 300.0
     MAX_REQUEST_SIZE: int = 1_048_576  # 1 MB – general request body
