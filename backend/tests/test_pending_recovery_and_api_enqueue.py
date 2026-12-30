@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from arq import Retry
 from fastapi import FastAPI, status
@@ -336,14 +337,21 @@ class TestAPIEnqueueFailuresAndRetryBudget:
         )
         app = FastAPI()
         app.include_router(v1_router, prefix="/api/v1")
-        client = TestClient(app, raise_server_exceptions=True)
+
+        # Execute through httpx.ASGITransport on a single asyncio loop rather than
+        # Starlette TestClient's AnyIO BlockingPortal, whose TaskGroup teardown can race
+        # a simulated BaseException into concurrent.futures.CancelledError.
+        async def _invoke_crashing_post() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    f"/api/v1/investigations/{inv_id}/retrieve",
+                    json={"query": "crash recovery query", "paper_limit": 6},
+                )
 
         # Simulate API crash right after DB commit (before Redis enqueue or _mark_enqueue_failed)
         with pytest.raises(_ProcessTerminatedAfterCommit):
-            client.post(
-                f"/api/v1/investigations/{inv_id}/retrieve",
-                json={"query": "crash recovery query", "paper_limit": 6},
-            )
+            asyncio.run(_invoke_crashing_post())
 
         with factory() as db:
             rows = list(ExecutionService(db).list_executions(inv_id))
@@ -738,3 +746,81 @@ class TestPostgreSQLPendingConcurrencyAndLegacyRecovery:
             )
             assert claim is not None
             assert claim.attempt_number == 1
+
+    def test_api_crash_between_commit_and_enqueue_recovered_by_sweep_postgres(
+        self, pg_factory, monkeypatch
+    ) -> None:
+        from contextlib import contextmanager
+
+        with pg_factory() as setup_db:
+            inv = Investigation(
+                id=uuid.uuid4(),
+                title="PG API Crash Window",
+                topic="Recovery",
+                status=InvestigationStatus.CREATED,
+                paper_limit=5,
+            )
+            setup_db.add(inv)
+            setup_db.commit()
+            inv_id = inv.id
+
+        @contextmanager
+        def _test_scope():
+            db = pg_factory()
+            try:
+                yield db
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+        class _ProcessTerminatedAfterCommit(BaseException):
+            pass
+
+        monkeypatch.setattr("app.modules.retrieval.api.routes.session_scope", _test_scope)
+        monkeypatch.setattr(
+            "app.modules.retrieval.api.routes.enqueue_retrieval",
+            AsyncMock(side_effect=_ProcessTerminatedAfterCommit()),
+        )
+        app = FastAPI()
+        app.include_router(v1_router, prefix="/api/v1")
+
+        async def _invoke_crashing_post() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await client.post(
+                    f"/api/v1/investigations/{inv_id}/retrieve",
+                    json={"query": "pg crash recovery query", "paper_limit": 6},
+                )
+
+        with pytest.raises(_ProcessTerminatedAfterCommit):
+            asyncio.run(_invoke_crashing_post())
+
+        with pg_factory() as db:
+            rows = list(ExecutionService(db).list_executions(inv_id))
+            assert len(rows) == 1
+            exe_id = rows[0].id
+            assert rows[0].status == ExecutionStatus.PENDING
+            db.execute(
+                text(
+                    "UPDATE executions SET created_at = clock_timestamp() - interval '5 minutes' "
+                    "WHERE id = :id"
+                ),
+                {"id": exe_id},
+            )
+            db.commit()
+
+        enqueue_ok = AsyncMock(return_value="pg-recovered-from-api-crash")
+        with pg_factory() as rec_db:
+            report = asyncio.run(
+                ExecutionRecoveryService(rec_db).recover_stale_executions(
+                    pending_timeout_seconds=120.0,
+                    enqueue_fn=enqueue_ok,
+                )
+            )
+            assert report.pending_requeued == 1
+            enqueue_ok.assert_awaited_once_with(
+                str(exe_id), str(inv_id), "pg crash recovery query", 6
+            )

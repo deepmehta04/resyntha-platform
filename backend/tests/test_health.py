@@ -7,6 +7,9 @@ to end.  Dependencies are mocked to avoid external services.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -282,6 +285,167 @@ class TestReadiness:
         emb = resp.json()["components"]["embedding"]
         assert emb["status"] == "unhealthy"
         assert "sentence-transformers" in emb["reason"]
+
+    def test_ready_delayed_postgres_bounded_by_deadline(self, client: TestClient) -> None:
+        release_db = threading.Event()
+
+        def _slow_db() -> bool:
+            release_db.wait(timeout=5.0)
+            return True
+
+        fake_settings = type(
+            "_S",
+            (),
+            {
+                "HEALTH_CHECK_TIMEOUT_SECONDS": 0.25,
+                "EMBEDDING_PROVIDER": "local",
+                "REDIS_URL": "redis://localhost:6379/0",
+                "LLM_PROVIDER": "groq",
+                "GROQ_API_KEY": "k",
+            },
+        )()
+
+        try:
+            with (
+                patch("app.health.service.get_settings", return_value=fake_settings),
+                patch("app.health.service._check_db", side_effect=_slow_db),
+                patch("app.health.service._check_redis", AsyncMock(return_value=True)),
+            ):
+                start = time.monotonic()
+                resp = client.get("/api/v1/ready")
+                elapsed = time.monotonic() - start
+                live = client.get("/api/v1/live")
+        finally:
+            release_db.set()
+
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert elapsed < 0.75
+        body = resp.json()
+        assert body["components"]["database"]["status"] == "unhealthy"
+        assert body["components"]["schema"]["status"] == "unhealthy"
+        assert live.status_code == status.HTTP_200_OK
+
+    def test_ready_delayed_schema_shares_overall_deadline(self, client: TestClient) -> None:
+        release_schema = threading.Event()
+
+        def _delayed_db() -> bool:
+            time.sleep(0.12)
+            return True
+
+        def _slow_schema() -> tuple[bool, str | None]:
+            release_schema.wait(timeout=5.0)
+            return True, None
+
+        fake_settings = type(
+            "_S",
+            (),
+            {
+                "HEALTH_CHECK_TIMEOUT_SECONDS": 0.30,
+                "EMBEDDING_PROVIDER": "local",
+                "REDIS_URL": "redis://localhost:6379/0",
+                "LLM_PROVIDER": "groq",
+                "GROQ_API_KEY": "k",
+            },
+        )()
+
+        try:
+            with (
+                patch("app.health.service.get_settings", return_value=fake_settings),
+                patch("app.health.service._check_db", side_effect=_delayed_db),
+                patch("app.health.service._check_schema", side_effect=_slow_schema),
+                patch("app.health.service._check_redis", AsyncMock(return_value=True)),
+            ):
+                start = time.monotonic()
+                resp = client.get("/api/v1/ready")
+                elapsed = time.monotonic() - start
+        finally:
+            release_schema.set()
+
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert elapsed < 0.75
+        body = resp.json()
+        assert body["components"]["database"]["status"] == "healthy"
+        assert body["components"]["schema"]["status"] == "unhealthy"
+
+    def test_ready_delayed_redis_bounded_and_single_ping(self, client: TestClient) -> None:
+        async def _slow_redis() -> bool:
+            await asyncio.sleep(5.0)
+            return True
+
+        redis_mock = AsyncMock(side_effect=_slow_redis)
+        fake_settings = type(
+            "_S",
+            (),
+            {
+                "HEALTH_CHECK_TIMEOUT_SECONDS": 0.25,
+                "EMBEDDING_PROVIDER": "local",
+                "REDIS_URL": "redis://localhost:6379/0",
+                "LLM_PROVIDER": "groq",
+                "GROQ_API_KEY": "k",
+            },
+        )()
+
+        with (
+            patch("app.health.service.get_settings", return_value=fake_settings),
+            patch("app.health.service._check_db", return_value=True),
+            patch("app.health.service._check_schema", return_value=(True, None)),
+            patch("app.health.service._check_redis", redis_mock),
+        ):
+            start = time.monotonic()
+            resp = client.get("/api/v1/ready")
+            elapsed = time.monotonic() - start
+
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert elapsed < 0.75
+        assert redis_mock.await_count == 1
+        body = resp.json()
+        assert body["components"]["redis"]["status"] == "unhealthy"
+        assert body["components"]["worker"]["status"] == "unhealthy"
+
+    def test_ready_combined_dependency_delays_share_single_deadline(
+        self, client: TestClient
+    ) -> None:
+        release_db = threading.Event()
+
+        def _slow_db() -> bool:
+            release_db.wait(timeout=5.0)
+            return True
+
+        async def _slow_redis() -> bool:
+            await asyncio.sleep(5.0)
+            return True
+
+        fake_settings = type(
+            "_S",
+            (),
+            {
+                "HEALTH_CHECK_TIMEOUT_SECONDS": 0.25,
+                "EMBEDDING_PROVIDER": "local",
+                "REDIS_URL": "redis://localhost:6379/0",
+                "LLM_PROVIDER": "groq",
+                "GROQ_API_KEY": "k",
+            },
+        )()
+
+        try:
+            with (
+                patch("app.health.service.get_settings", return_value=fake_settings),
+                patch("app.health.service._check_db", side_effect=_slow_db),
+                patch("app.health.service._check_redis", AsyncMock(side_effect=_slow_redis)),
+            ):
+                start = time.monotonic()
+                resp = client.get("/api/v1/ready")
+                elapsed = time.monotonic() - start
+        finally:
+            release_db.set()
+
+        assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert elapsed < 0.75
+        body = resp.json()
+        assert body["components"]["database"]["status"] == "unhealthy"
+        assert body["components"]["schema"]["status"] == "unhealthy"
+        assert body["components"]["redis"]["status"] == "unhealthy"
+        assert body["components"]["worker"]["status"] == "unhealthy"
 
 
 class TestComponentHealth:
