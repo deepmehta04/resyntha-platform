@@ -71,6 +71,7 @@ def _dynamic_llm(
     entered_event: threading.Event | None = None,
     release_event: threading.Event | None = None,
     fail_on_model: str | None = None,
+    include_plan: bool = True,
 ) -> _ScriptedLLMProvider:
     class _DynamicLLM(_ScriptedLLMProvider):
         async def generate_structured(
@@ -103,7 +104,12 @@ def _dynamic_llm(
                 max_tokens=max_tokens,
             )
 
-    return _DynamicLLM([_plan_payload(plan_query), _suff_payload("sufficient")])
+    initial_items = (
+        [_plan_payload(plan_query), _suff_payload("sufficient")]
+        if include_plan
+        else [_suff_payload("sufficient")]
+    )
+    return _DynamicLLM(initial_items)
 
 
 class TestCheckpointingUnitAndCompatibility:
@@ -702,10 +708,10 @@ class TestPostgreSQLDurableCheckpointing:
 
         asyncio.run(_worker1_crash_then_shutdown())
 
-        # Worker 2 starts fresh (new checkpointer manager & pool) and re-runs same logical execution.
+        # Worker 2 starts fresh (new checkpointer manager & pool) and resumes interrupted execution.
         monkeypatch.setattr(
             "app.workers.retrieval_job.ProviderFactory.create",
-            lambda *_a, **_kw: _dynamic_llm("restart q"),
+            lambda *_a, **_kw: _dynamic_llm("restart q", include_plan=False),
         )
 
         async def _worker2_restart_and_inspect() -> None:
@@ -1330,7 +1336,7 @@ class TestPostgreSQLDurableCheckpointing:
         finally:
             self._delete_thread_rows(pg_url, thread_id)
 
-    def test_ainvoke_initial_state_does_not_auto_resume_incomplete_or_completed_checkpoints(
+    def test_checkpoint_recovery_resumes_incomplete_and_reconciles_completed(
         self, pg_url: str, pg_factory
     ) -> None:
         with pg_factory() as db:
@@ -1410,14 +1416,12 @@ class TestPostgreSQLDurableCheckpointing:
                 partial_count = self._count_checkpoints(pg_url, thread_id)
                 assert partial_count >= 2
 
-                # 2. Second ainvoke(initial_state) on same thread_id must re-run plan_research from START.
-                llm2 = _CountingLLM(
-                    [_plan_payload("rerun fresh query"), _suff_payload("sufficient")]
-                )
+                # 2. Second run on incomplete thread deterministically resumes WITHOUT re-running plan_research.
+                llm2 = _CountingLLM([_suff_payload("sufficient")])
                 deps2 = build_default_workflow_dependencies(
                     llm_provider=llm2,
                     retrieval_service=RetrievalService(
-                        providers=[_FakeRetrievalProvider({"rerun fresh query": [p]})]
+                        providers=[_FakeRetrievalProvider({"incomplete run query": [p]})]
                     ),
                     session_factory=_session_scope_for(pg_factory),
                     ownership=own,
@@ -1425,40 +1429,38 @@ class TestPostgreSQLDurableCheckpointing:
                 res2 = await AgenticWorkflowExecutor(deps2, checkpointer=saver).run(
                     investigation_id=inv_id,
                     execution_id=exec_id,
-                    research_question="rerun fresh query",
+                    research_question="incomplete run query",
                     owner_token=own.owner_token,
                     ownership_version=own.ownership_version,
                     attempt_number=own.attempt_number,
                     max_refinements=0,
                 )
-                assert llm2.plan_calls == 1
+                assert res2.recovery_decision == "resume_incomplete"
+                assert llm2.plan_calls == 0
                 assert res2.terminal_outcome == WorkflowTerminalOutcome.SUCCEEDED
-                assert res2.state["executed_queries"] == ["rerun fresh query"]
+                assert res2.state["executed_queries"] == ["incomplete run query"]
 
-                # 3. Third ainvoke(initial_state) against COMPLETED checkpoints also starts from START.
-                llm3 = _CountingLLM(
-                    [_plan_payload("third fresh query"), _suff_payload("sufficient")]
-                )
+                # 3. Third run against COMPLETED checkpoints reconciles cleanly with zero LLM calls.
+                llm3 = _CountingLLM([])
                 deps3 = build_default_workflow_dependencies(
                     llm_provider=llm3,
-                    retrieval_service=RetrievalService(
-                        providers=[_FakeRetrievalProvider({"third fresh query": [p]})]
-                    ),
+                    retrieval_service=RetrievalService(providers=[]),
                     session_factory=_session_scope_for(pg_factory),
                     ownership=own,
                 )
                 res3 = await AgenticWorkflowExecutor(deps3, checkpointer=saver).run(
                     investigation_id=inv_id,
                     execution_id=exec_id,
-                    research_question="third fresh query",
+                    research_question="incomplete run query",
                     owner_token=own.owner_token,
                     ownership_version=own.ownership_version,
                     attempt_number=own.attempt_number,
                     max_refinements=0,
                 )
-                assert llm3.plan_calls == 1
+                assert res3.recovery_decision == "reconcile_completed"
+                assert llm3.plan_calls == 0
                 assert res3.terminal_outcome == WorkflowTerminalOutcome.SUCCEEDED
-                assert res3.state["executed_queries"] == ["third fresh query"]
+                assert res3.state["executed_queries"] == ["incomplete run query"]
             finally:
                 await mgr.close()
 
