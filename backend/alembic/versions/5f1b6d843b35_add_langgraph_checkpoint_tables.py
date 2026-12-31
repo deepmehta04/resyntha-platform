@@ -10,6 +10,11 @@ Initializes LangGraph's official PostgreSQL checkpoint schema
 ``ensure_checkpoint_schema`` under a PostgreSQL session advisory lock
 with ``autocommit=True`` so ``CREATE INDEX CONCURRENTLY`` runs safely
 outside API/worker replica startup.
+
+WARNING — DESTRUCTIVE DOWNGRADE:
+    ``downgrade()`` drops ``checkpoint_writes``, ``checkpoint_blobs``,
+    ``checkpoints``, and ``checkpoint_migrations`` with ``CASCADE``,
+    permanently deleting all persisted LangGraph checkpoint history.
 """
 
 from collections.abc import Sequence
@@ -43,6 +48,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """DESTRUCTIVE: drops all LangGraph checkpoint tables and deletes history."""
     url = _resolve_postgres_url()
     if url is None:
         return

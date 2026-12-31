@@ -120,6 +120,22 @@ async def _verify_ownership_in_tx(
         )
 
 
+def _assert_thread_id_value(thread_id: object, identity: WorkflowIdentity) -> None:
+    if not isinstance(thread_id, str) or thread_id != identity.thread_id:
+        raise PermissionError(
+            "Checkpoint access rejected across thread boundary: "
+            f"expected {identity.thread_id!r}, got {thread_id!r}"
+        )
+
+
+def _assert_thread_boundary(
+    config: RunnableConfig | None,
+    identity: WorkflowIdentity,
+) -> None:
+    configurable = (config or {}).get("configurable") or {}
+    _assert_thread_id_value(configurable.get("thread_id"), identity)
+
+
 def _merge_checkpoint_metadata(
     metadata: CheckpointMetadata,
     identity: WorkflowIdentity,
@@ -156,6 +172,7 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         return self._delegate.get_next_version(current, channel)
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        _assert_thread_boundary(config, self._identity)
         return await self._delegate.aget_tuple(config)
 
     async def alist(
@@ -166,6 +183,7 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> AsyncIterator[CheckpointTuple]:
+        _assert_thread_boundary(config, self._identity)
         async for item in self._delegate.alist(config, filter=filter, before=before, limit=limit):
             yield item
 
@@ -175,6 +193,7 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         config: RunnableConfig,
         channels: Sequence[str],
     ) -> Mapping[str, DeltaChannelHistory]:
+        _assert_thread_boundary(config, self._identity)
         return await self._delegate.aget_delta_channel_history(config=config, channels=channels)
 
     async def aput(
@@ -184,6 +203,7 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        _assert_thread_boundary(config, self._identity)
         if self._fast_abort_check is not None:
             self._fast_abort_check()
 
@@ -202,6 +222,7 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        _assert_thread_boundary(config, self._identity)
         if self._fast_abort_check is not None:
             self._fast_abort_check()
 
@@ -213,9 +234,18 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
             await tx_saver.aput_writes(config, writes, task_id, task_path)
 
     async def adelete_thread(self, thread_id: str) -> None:
-        await self._delegate.adelete_thread(thread_id)
+        _assert_thread_id_value(thread_id, self._identity)
+        if self._fast_abort_check is not None:
+            self._fast_abort_check()
+        async with self._pool.connection() as conn, conn.transaction():
+            if self._ownership is not None:
+                await _verify_ownership_in_tx(conn, self._ownership)
+            tx_saver = AsyncPostgresSaver(conn=conn, serde=self._delegate.serde)
+            tx_saver.supports_pipeline = False
+            await tx_saver.adelete_thread(thread_id)
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        _assert_thread_boundary(config, self._identity)
         return self._delegate.get_tuple(config)
 
     def list(
@@ -226,6 +256,7 @@ class FencedPostgresCheckpointSaver(BaseCheckpointSaver[str]):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        _assert_thread_boundary(config, self._identity)
         return self._delegate.list(config, filter=filter, before=before, limit=limit)
 
 
@@ -256,6 +287,7 @@ class FencedGuardCheckpointSaver(BaseCheckpointSaver[Any]):
         return self._delegate.get_next_version(current, channel)
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        _assert_thread_boundary(config, self._identity)
         return await self._delegate.aget_tuple(config)
 
     async def alist(
@@ -266,6 +298,7 @@ class FencedGuardCheckpointSaver(BaseCheckpointSaver[Any]):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> AsyncIterator[CheckpointTuple]:
+        _assert_thread_boundary(config, self._identity)
         async for item in self._delegate.alist(config, filter=filter, before=before, limit=limit):
             yield item
 
@@ -276,6 +309,7 @@ class FencedGuardCheckpointSaver(BaseCheckpointSaver[Any]):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        _assert_thread_boundary(config, self._identity)
         if self._guard_fn is not None:
             self._guard_fn()
         stamped = _merge_checkpoint_metadata(metadata, self._identity)
@@ -288,11 +322,13 @@ class FencedGuardCheckpointSaver(BaseCheckpointSaver[Any]):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        _assert_thread_boundary(config, self._identity)
         if self._guard_fn is not None:
             self._guard_fn()
         await self._delegate.aput_writes(config, writes, task_id, task_path)
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
+        _assert_thread_boundary(config, self._identity)
         return self._delegate.get_tuple(config)
 
     def list(
@@ -303,4 +339,5 @@ class FencedGuardCheckpointSaver(BaseCheckpointSaver[Any]):
         before: RunnableConfig | None = None,
         limit: int | None = None,
     ) -> Iterator[CheckpointTuple]:
+        _assert_thread_boundary(config, self._identity)
         return self._delegate.list(config, filter=filter, before=before, limit=limit)

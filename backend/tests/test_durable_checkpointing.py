@@ -306,6 +306,95 @@ class TestCheckpointingUnitAndCompatibility:
             for t in tuples
         )
 
+    def test_fenced_guard_enforces_thread_boundary_and_cancels_to_thread_db_cleanly(
+        self,
+    ) -> None:
+        from contextlib import contextmanager
+
+        inv_id = uuid.uuid4()
+        exec_id = uuid.uuid4()
+        other_exec_id = uuid.uuid4()
+        identity = build_workflow_identity(
+            investigation_id=inv_id,
+            execution_id=exec_id,
+            owner_token="worker-a",
+            ownership_version=1,
+        )
+        fenced = FencedGuardCheckpointSaver(delegate=InMemorySaver(), identity=identity)
+        other_cfg = {
+            "configurable": {"thread_id": derive_thread_id(other_exec_id, investigation_id=inv_id)}
+        }
+
+        async def _verify_cross_thread_rejected() -> None:
+            with pytest.raises(PermissionError, match="thread boundary"):
+                await fenced.aget_tuple(other_cfg)  # type: ignore[arg-type]
+            with pytest.raises(PermissionError, match="thread boundary"):
+                async for _ in fenced.alist(other_cfg):  # type: ignore[arg-type]
+                    pass
+            with pytest.raises(PermissionError, match="thread boundary"):
+                async for _ in fenced.alist(None):
+                    pass
+            with pytest.raises(PermissionError, match="thread boundary"):
+                await fenced.aput(other_cfg, {}, {}, {})  # type: ignore[arg-type]
+            with pytest.raises(PermissionError, match="thread boundary"):
+                await fenced.aput_writes(other_cfg, [], task_id="t1")  # type: ignore[arg-type]
+
+        asyncio.run(_verify_cross_thread_rejected())
+
+        # Coroutine cancellation while an asyncio.to_thread DB check is waiting closes its session.
+        factory = _sqlite_session_factory()
+        with factory() as setup_db:
+            inv, exe = _seed(setup_db)
+            s_inv_id, s_exec_id = inv.id, exe.id
+
+        entered_db = threading.Event()
+        release_db = threading.Event()
+        session_states: list[bool] = []
+
+        @contextmanager
+        def _tracking_scope():
+            db = factory()
+            try:
+                yield db
+            finally:
+                db.close()
+                session_states.append(True)
+
+        def _blocking_guard() -> None:
+            with _tracking_scope() as db:
+                _ = db.get(Execution, s_exec_id)
+                entered_db.set()
+                release_db.wait(timeout=5)
+
+        deps = build_default_workflow_dependencies(
+            llm_provider=_dynamic_llm("cancel thread query"),
+            retrieval_service=RetrievalService(
+                providers=[_FakeRetrievalProvider({"cancel thread query": []})]
+            ),
+            session_factory=_tracking_scope,
+            guard_fn=_blocking_guard,
+        )
+        executor = AgenticWorkflowExecutor(deps, checkpointer=None)
+
+        async def _cancel_mid_to_thread() -> None:
+            task = asyncio.create_task(
+                executor.run(
+                    investigation_id=s_inv_id,
+                    execution_id=s_exec_id,
+                    research_question="cancel thread query",
+                    max_refinements=0,
+                )
+            )
+            while not entered_db.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            release_db.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_cancel_mid_to_thread())
+        assert session_states == [True]
+
 
 class TestPostgreSQLDurableCheckpointing:
     @pytest.fixture
@@ -1122,5 +1211,258 @@ class TestPostgreSQLDurableCheckpointing:
                 assert row.ownership_version == 2
                 artifacts = ArtifactService(check_db).list_artifacts(inv_id)
                 assert artifacts == []
+        finally:
+            self._delete_thread_rows(pg_url, thread_id)
+
+    def test_concurrent_checkpoint_write_versus_reclaim_and_startup_no_ddl(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Startup (initialize_services and startup_worker) must never invoke schema DDL.
+        ddl_calls: list[str] = []
+        monkeypatch.setattr(
+            "app.modules.research.checkpointing.schema.ensure_checkpoint_schema",
+            lambda *_a, **_kw: ddl_calls.append("ensure") or 9,
+        )
+        monkeypatch.setattr(
+            "langgraph.checkpoint.postgres.PostgresSaver.setup",
+            lambda *_a, **_kw: ddl_calls.append("setup"),
+        )
+        settings_on = Settings(
+            _env_file=None,
+            ENVIRONMENT=Environment.TESTING,
+            SECRET_KEY="x" * 32,
+            DATABASE_URL=pg_url,
+            REDIS_URL="",
+            AGENTIC_CHECKPOINT_ENABLED=True,
+        )
+
+        async def _check_startup_no_ddl() -> None:
+            await initialize_services(settings_on)
+            await shutdown_services()
+            monkeypatch.setattr("app.workers.worker.get_settings", lambda: settings_on)
+            await startup_worker({})
+            await shutdown_worker({})
+
+        asyncio.run(_check_startup_no_ddl())
+        assert ddl_calls == []
+
+        with pg_factory() as db:
+            inv, exe = _seed(db, exec_status=ExecutionStatus.PENDING)
+            inv_id, exec_id = inv.id, exe.id
+            own_a = ExecutionService(db).claim_execution(
+                exec_id, owner_token="worker-a", lease_ttl_seconds=60.0
+            )
+            assert own_a is not None
+        thread_id = derive_thread_id(exec_id, investigation_id=inv_id)
+
+        # Hold FOR UPDATE row lock in Thread 1 while reclaiming ownership (v1 -> v2), and start
+        # Worker A's concurrent FencedPostgresCheckpointSaver.aput() while the lock is held.
+        # Worker A must serialize on executions.id, see the committed reclaim once Thread 1 commits,
+        # reject with StaleOwnershipError, and persist zero checkpoints; cross-thread access fails too.
+        lock_acquired = threading.Event()
+        release_reclaim = threading.Event()
+        conninfo = normalize_psycopg_conninfo(pg_url)
+
+        def _reclaim_holding_row_lock() -> None:
+            with psycopg.Connection.connect(conninfo, autocommit=False) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT ownership_version FROM executions WHERE id = %s FOR UPDATE",
+                        (exec_id,),
+                    )
+                    cur.execute(
+                        "UPDATE executions SET owner_token = 'worker-b', "
+                        "ownership_version = ownership_version + 1 WHERE id = %s",
+                        (exec_id,),
+                    )
+                    lock_acquired.set()
+                    time.sleep(0.25)
+                    release_reclaim.wait(timeout=5)
+                conn.commit()
+
+        async def _concurrent_race() -> None:
+            mgr = PostgresCheckpointManager(database_url=pg_url, min_size=1, max_size=4)
+            await mgr.initialize()
+            try:
+                id_a = build_workflow_identity(
+                    investigation_id=inv_id, execution_id=exec_id, ownership=own_a
+                )
+                saver_a = mgr.create_execution_saver(identity=id_a)
+
+                # Enforce thread boundary on Postgres saver reads/writes/deletes.
+                other_thread = derive_thread_id(uuid.uuid4(), investigation_id=inv_id)
+                with pytest.raises(PermissionError, match="thread boundary"):
+                    await saver_a.aget_tuple({"configurable": {"thread_id": other_thread}})
+                with pytest.raises(PermissionError, match="thread boundary"):
+                    await saver_a.adelete_thread(other_thread)
+
+                reclaim_thread = threading.Thread(target=_reclaim_holding_row_lock)
+                reclaim_thread.start()
+                assert lock_acquired.wait(timeout=5)
+
+                cp = {
+                    "v": 4,
+                    "ts": datetime.now(UTC).isoformat(),
+                    "id": str(uuid.uuid4()),
+                    "channel_values": {"research_question": "racing write"},
+                    "channel_versions": {"research_question": "0001"},
+                    "versions_seen": {},
+                }
+                cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+
+                # Launch concurrent aput while reclaim_thread still holds FOR UPDATE, then release it.
+                async def _unblock_shortly() -> None:
+                    await asyncio.sleep(0.1)
+                    release_reclaim.set()
+
+                unblocker = asyncio.create_task(_unblock_shortly())
+                with pytest.raises(StaleOwnershipError) as exc_race:
+                    await saver_a.aput(cfg, cp, {"source": "loop", "step": 1}, {})  # type: ignore[arg-type]
+                await unblocker
+                reclaim_thread.join(timeout=5)
+                assert exc_race.value.reason == "fencing_token_mismatch"
+                assert self._count_checkpoints(pg_url, thread_id) == 0
+            finally:
+                await mgr.close()
+
+        try:
+            asyncio.run(_concurrent_race())
+        finally:
+            self._delete_thread_rows(pg_url, thread_id)
+
+    def test_ainvoke_initial_state_does_not_auto_resume_incomplete_or_completed_checkpoints(
+        self, pg_url: str, pg_factory
+    ) -> None:
+        with pg_factory() as db:
+            inv, exe = _seed(db, exec_status=ExecutionStatus.PENDING)
+            inv_id, exec_id = inv.id, exe.id
+            own = ExecutionService(db).claim_execution(
+                exec_id, owner_token="resume-check-worker", lease_ttl_seconds=120.0
+            )
+            assert own is not None
+
+        thread_id = derive_thread_id(exec_id, investigation_id=inv_id)
+        p = _paper("No Auto Resume Paper", f"no-resume-{uuid.uuid4().hex[:6]}")
+        identity = build_workflow_identity(
+            investigation_id=inv_id, execution_id=exec_id, ownership=own
+        )
+
+        class _CountingLLM(_ScriptedLLMProvider):
+            def __init__(self, responses: list[Any], *, fail_on_model: str | None = None) -> None:
+                super().__init__(responses)
+                self.plan_calls = 0
+                self.fail_on_model = fail_on_model
+
+            async def generate_structured(
+                self,
+                system_prompt: str,
+                user_prompt: str,
+                response_model: type[Any],
+                max_retries: int = 3,
+                temperature: float = 0.3,
+                max_tokens: int = 4096,
+            ):
+                if response_model.__name__ == "_RawPlanPayload":
+                    self.plan_calls += 1
+                if self.fail_on_model and response_model.__name__ == self.fail_on_model:
+                    raise RuntimeError("Simulated mid-graph crash")
+                if response_model.__name__ == "_RawSynthesisPayload":
+                    ids = re.findall(r'"paper_id":\s*"([0-9a-f-]{36})"', user_prompt)
+                    self._queue.appendleft(_synthesis_payload_for_first_paper(ids))
+                return await super().generate_structured(
+                    system_prompt,
+                    user_prompt,
+                    response_model,
+                    max_retries=max_retries,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+
+        async def _verify_reinvoke_starts_fresh() -> None:
+            mgr = PostgresCheckpointManager(database_url=pg_url, min_size=1, max_size=4)
+            await mgr.initialize()
+            try:
+                saver = mgr.create_execution_saver(identity=identity)
+                # 1. Incomplete run crashing after plan_research + discover_literature.
+                llm1 = _CountingLLM(
+                    [_plan_payload("incomplete run query")],
+                    fail_on_model="_RawSufficiencyPayload",
+                )
+                deps1 = build_default_workflow_dependencies(
+                    llm_provider=llm1,
+                    retrieval_service=RetrievalService(
+                        providers=[_FakeRetrievalProvider({"incomplete run query": [p]})]
+                    ),
+                    session_factory=_session_scope_for(pg_factory),
+                    ownership=own,
+                )
+                with pytest.raises(RuntimeError, match="Simulated mid-graph crash"):
+                    await AgenticWorkflowExecutor(deps1, checkpointer=saver).run(
+                        investigation_id=inv_id,
+                        execution_id=exec_id,
+                        research_question="incomplete run query",
+                        owner_token=own.owner_token,
+                        ownership_version=own.ownership_version,
+                        attempt_number=own.attempt_number,
+                        max_refinements=0,
+                    )
+                assert llm1.plan_calls == 1
+                partial_count = self._count_checkpoints(pg_url, thread_id)
+                assert partial_count >= 2
+
+                # 2. Second ainvoke(initial_state) on same thread_id must re-run plan_research from START.
+                llm2 = _CountingLLM(
+                    [_plan_payload("rerun fresh query"), _suff_payload("sufficient")]
+                )
+                deps2 = build_default_workflow_dependencies(
+                    llm_provider=llm2,
+                    retrieval_service=RetrievalService(
+                        providers=[_FakeRetrievalProvider({"rerun fresh query": [p]})]
+                    ),
+                    session_factory=_session_scope_for(pg_factory),
+                    ownership=own,
+                )
+                res2 = await AgenticWorkflowExecutor(deps2, checkpointer=saver).run(
+                    investigation_id=inv_id,
+                    execution_id=exec_id,
+                    research_question="rerun fresh query",
+                    owner_token=own.owner_token,
+                    ownership_version=own.ownership_version,
+                    attempt_number=own.attempt_number,
+                    max_refinements=0,
+                )
+                assert llm2.plan_calls == 1
+                assert res2.terminal_outcome == WorkflowTerminalOutcome.SUCCEEDED
+                assert res2.state["executed_queries"] == ["rerun fresh query"]
+
+                # 3. Third ainvoke(initial_state) against COMPLETED checkpoints also starts from START.
+                llm3 = _CountingLLM(
+                    [_plan_payload("third fresh query"), _suff_payload("sufficient")]
+                )
+                deps3 = build_default_workflow_dependencies(
+                    llm_provider=llm3,
+                    retrieval_service=RetrievalService(
+                        providers=[_FakeRetrievalProvider({"third fresh query": [p]})]
+                    ),
+                    session_factory=_session_scope_for(pg_factory),
+                    ownership=own,
+                )
+                res3 = await AgenticWorkflowExecutor(deps3, checkpointer=saver).run(
+                    investigation_id=inv_id,
+                    execution_id=exec_id,
+                    research_question="third fresh query",
+                    owner_token=own.owner_token,
+                    ownership_version=own.ownership_version,
+                    attempt_number=own.attempt_number,
+                    max_refinements=0,
+                )
+                assert llm3.plan_calls == 1
+                assert res3.terminal_outcome == WorkflowTerminalOutcome.SUCCEEDED
+                assert res3.state["executed_queries"] == ["third fresh query"]
+            finally:
+                await mgr.close()
+
+        try:
+            asyncio.run(_verify_reinvoke_starts_fresh())
         finally:
             self._delete_thread_rows(pg_url, thread_id)
