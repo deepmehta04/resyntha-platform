@@ -66,6 +66,7 @@ from app.modules.investigation.timeline.service import TimelineService
 from app.modules.paper.repository.repository import PaperRepository
 from app.modules.paper.service.service import PaperService
 from app.modules.research.checkpointing import (
+    CheckpointRecoveryError,
     build_workflow_identity,
     get_checkpoint_manager,
     initialize_checkpointer,
@@ -441,8 +442,7 @@ async def retrieval_job(
     logger.info(
         "retrieval_job_started",
         attempt=attempt,
-        query=query,
-        owner_token=owner_token,
+        paper_limit=paper_limit,
     )
 
     session: Session = SessionLocal()
@@ -503,7 +503,6 @@ async def retrieval_job(
             logger.warning(
                 "execution_claim_skipped",
                 execution_id=exec_id,
-                owner_token=owner_token,
             )
             return None
 
@@ -669,6 +668,8 @@ async def retrieval_job(
                 "checkpoint_enabled": checkpoint_enabled,
                 "thread_id": workflow_result.thread_id,
                 "checkpoint_ns": workflow_result.checkpoint_ns,
+                "recovery_decision": workflow_result.recovery_decision,
+                "resumed_from_checkpoint_id": workflow_result.resumed_from_checkpoint_id,
                 "terminal_outcome": workflow_result.terminal_outcome.value,
                 "token_usage": workflow_result.token_usage.model_dump(),
                 "persisted_artifact_ids": workflow_result.persisted_artifact_ids,
@@ -879,6 +880,43 @@ async def retrieval_job(
             expected_version=exc.expected_version,
             actual_version=exc.actual_version,
         )
+        return None
+
+    except CheckpointRecoveryError as exc:
+        session.rollback()
+        logger.error(
+            "checkpoint_recovery_failed",
+            execution_id=exec_id,
+            investigation_id=inv_id,
+            thread_id=exc.thread_id,
+            checkpoint_id=exc.checkpoint_id,
+            recovery_attempt=ownership.attempt_number if ownership else attempt,
+            ownership_version=ownership.ownership_version if ownership else None,
+            failure_reason=exc.reason.value,
+        )
+        try:
+            _finalize_execution(
+                session,
+                execution_id,
+                investigation_id,
+                ExecutionStatus.FAILED,
+                message=exc.safe_message,
+                extra_metadata={
+                    "workflow_mode": "agentic",
+                    "checkpoint_enabled": True,
+                    "thread_id": exc.thread_id,
+                    "checkpoint_id": exc.checkpoint_id,
+                    "failure_reason": exc.reason.value,
+                    "error": exc.safe_message,
+                },
+                ownership=ownership,
+            )
+        except (StaleOwnershipError, ExecutionCancelledError):
+            session.rollback()
+        except Exception:
+            logger.exception("failed_to_finalize_checkpoint_recovery_error", execution_id=exec_id)
+        _metrics.worker_jobs_failed_total.inc()
+        _metrics.investigation_failed_total.inc()
         return None
 
     except PipelineException as exc:

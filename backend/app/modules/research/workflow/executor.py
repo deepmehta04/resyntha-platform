@@ -22,6 +22,10 @@ from app.modules.research.checkpointing.identity import (
     DEFAULT_CHECKPOINT_NS,
     build_workflow_identity,
 )
+from app.modules.research.checkpointing.recovery import (
+    CheckpointRecoveryDecision,
+    inspect_checkpoint_for_recovery,
+)
 from app.modules.research.validation.citation_verifier import CitationVerifier
 from app.modules.research.workflow.graph import build_research_workflow_graph
 from app.modules.research.workflow.nodes import AgenticWorkflowDependencies
@@ -51,6 +55,9 @@ class AgenticWorkflowResult:
     duration_seconds: float
     thread_id: str | None = None
     checkpoint_ns: str = DEFAULT_CHECKPOINT_NS
+    recovery_decision: str = CheckpointRecoveryDecision.START_FRESH.value
+    resumed_from_checkpoint_id: str | None = None
+    resumed_next_nodes: tuple[str, ...] = ()
 
 
 def build_default_workflow_dependencies(
@@ -151,21 +158,71 @@ class AgenticWorkflowExecutor:
         )
 
         start = time.monotonic()
+        checkpoint_enabled = self._checkpointer is not None
+        recovery_decision = CheckpointRecoveryDecision.START_FRESH
+        resumed_from_checkpoint_id: str | None = None
+        resumed_next_nodes: tuple[str, ...] = ()
+
+        if checkpoint_enabled:
+            assert self._checkpointer is not None
+            inspection = await inspect_checkpoint_for_recovery(
+                compiled=self._compiled,
+                checkpointer=self._checkpointer,
+                identity=identity,
+                config=invoke_config,  # type: ignore[arg-type]
+            )
+            recovery_decision = inspection.decision
+            resumed_from_checkpoint_id = inspection.checkpoint_id
+            resumed_next_nodes = inspection.next_nodes
+            logger.info(
+                "agentic_checkpoint_recovery_evaluated",
+                execution_id=str(execution_id) if execution_id else None,
+                investigation_id=str(investigation_id),
+                thread_id=identity.thread_id,
+                checkpoint_id=inspection.checkpoint_id,
+                recovery_attempt=attempt_number,
+                ownership_version=ownership_version,
+                decision=recovery_decision.value,
+                next_nodes=list(resumed_next_nodes),
+                pending_writes_count=inspection.pending_writes_count,
+            )
+
         logger.info(
             "agentic_workflow_started",
             execution_id=str(execution_id) if execution_id else None,
             investigation_id=str(investigation_id),
-            checkpoint_enabled=self._checkpointer is not None,
-            thread_id=identity.thread_id if self._checkpointer is not None else None,
+            checkpoint_enabled=checkpoint_enabled,
+            thread_id=identity.thread_id if checkpoint_enabled else None,
+            checkpoint_id=resumed_from_checkpoint_id,
+            recovery_decision=recovery_decision.value,
+            recovery_attempt=attempt_number,
+            ownership_version=ownership_version,
             max_refinements=max_refinements,
             paper_limit=paper_limit,
             recursion_limit=max_steps,
         )
 
-        final_raw = await self._compiled.ainvoke(
-            initial_state,
-            config=invoke_config,  # type: ignore[arg-type]
-        )
+        if recovery_decision == CheckpointRecoveryDecision.RECONCILE_COMPLETED:
+            import asyncio
+
+            if self._deps.guard_fn is not None:
+                await asyncio.to_thread(self._deps.guard_fn)
+            assert inspection.completed_state is not None
+            final_raw: dict[str, Any] = dict(inspection.completed_state)
+        elif recovery_decision == CheckpointRecoveryDecision.RESUME_INCOMPLETE:
+            import asyncio
+
+            if self._deps.guard_fn is not None:
+                await asyncio.to_thread(self._deps.guard_fn)
+            final_raw = await self._compiled.ainvoke(
+                None,
+                config=invoke_config,  # type: ignore[arg-type]
+            )
+        else:
+            final_raw = await self._compiled.ainvoke(
+                initial_state,
+                config=invoke_config,  # type: ignore[arg-type]
+            )
         duration = round(time.monotonic() - start, 3)
 
         outcome = WorkflowTerminalOutcome(
@@ -177,13 +234,22 @@ class AgenticWorkflowExecutor:
             workflow_mode="agentic",
             outcome=outcome.value,
         )
+        if checkpoint_enabled:
+            get_metrics_service().workflow_checkpoint_resumptions_total.inc(
+                decision=recovery_decision.value,
+                outcome=outcome.value,
+            )
 
         logger.info(
             "agentic_workflow_finished",
             execution_id=str(execution_id) if execution_id else None,
             investigation_id=str(investigation_id),
-            checkpoint_enabled=self._checkpointer is not None,
-            thread_id=identity.thread_id if self._checkpointer is not None else None,
+            checkpoint_enabled=checkpoint_enabled,
+            thread_id=identity.thread_id if checkpoint_enabled else None,
+            checkpoint_id=resumed_from_checkpoint_id,
+            recovery_decision=recovery_decision.value,
+            recovery_attempt=attempt_number,
+            ownership_version=ownership_version,
             terminal_outcome=outcome.value,
             duration_seconds=duration,
             total_tokens=usage.total_tokens,
@@ -198,6 +264,9 @@ class AgenticWorkflowExecutor:
             failure_reason=final_raw.get("failure_reason"),
             error_message=final_raw.get("error_message"),
             duration_seconds=duration,
-            thread_id=identity.thread_id if self._checkpointer is not None else None,
+            thread_id=identity.thread_id if checkpoint_enabled else None,
             checkpoint_ns=identity.checkpoint_ns,
+            recovery_decision=recovery_decision.value,
+            resumed_from_checkpoint_id=resumed_from_checkpoint_id,
+            resumed_next_nodes=resumed_next_nodes,
         )

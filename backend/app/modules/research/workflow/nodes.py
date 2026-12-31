@@ -76,14 +76,25 @@ class AgenticWorkflowDependencies:
     include_stage_tracking: bool = True
 
 
-def _context_from_state(state: AgenticResearchState) -> ExecutionContextContract:
+def _context_from_state(
+    state: AgenticResearchState,
+    ownership: ExecutionOwnershipContext | None = None,
+) -> ExecutionContextContract:
     exec_raw = state.get("execution_id")
     return ExecutionContextContract(
         investigation_id=uuid.UUID(state["investigation_id"]),
         execution_id=uuid.UUID(exec_raw) if exec_raw else None,
-        ownership_version=int(state.get("ownership_version", 0)),
-        owner_token=state.get("owner_token"),
-        attempt_number=max(1, int(state.get("attempt_number", 1))),
+        ownership_version=(
+            ownership.ownership_version
+            if ownership is not None
+            else int(state.get("ownership_version", 0))
+        ),
+        owner_token=ownership.owner_token if ownership is not None else state.get("owner_token"),
+        attempt_number=(
+            ownership.attempt_number
+            if ownership is not None
+            else max(1, int(state.get("attempt_number", 1)))
+        ),
     )
 
 
@@ -188,7 +199,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def plan_research(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
 
         plan_input = ResearchPlanInput(
             context=ctx,
@@ -216,7 +227,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def discover_literature(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
 
         pending = list(state.get("pending_queries") or [])[: deps.max_search_queries]
         executed = list(state.get("executed_queries") or [])
@@ -295,7 +306,8 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
 
         if collected_papers:
             val_result = deps.validation_service.validate_papers(collected_papers)
-            validated_papers.extend(val_result.validated_papers)
+            val_dumped = val_result.model_dump(mode="json")
+            validated_papers.extend(val_dumped["validated_papers"])
 
             # Scoped DB transaction ONLY for deterministic Paper persistence under fence.
             await _acheck_guard(deps, state)
@@ -370,7 +382,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def evaluate_sufficiency(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
 
         plan_raw = state.get("plan")
         plan = ResearchPlanOutput.model_validate(plan_raw) if plan_raw else None
@@ -416,7 +428,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def refine_queries(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
 
         suff_raw = state.get("sufficiency") or {}
         missing_aspects = list(suff_raw.get("missing_aspects") or [])
@@ -474,7 +486,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def synthesize_research(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
 
         refs = [
             WorkflowEvidenceRef.model_validate(r)
@@ -510,7 +522,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def validate_citations(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
 
         synth_raw = state.get("synthesis")
         if synth_raw is None:
@@ -573,7 +585,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     async def persist_artifacts(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
-        ctx = _context_from_state(state)
+        ctx = _context_from_state(state, deps.ownership)
         now_iso = datetime.now(UTC).isoformat()
         persisted_ids = dict(state.get("persisted_artifact_ids") or {})
 
