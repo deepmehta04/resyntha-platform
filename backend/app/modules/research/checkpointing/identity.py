@@ -12,6 +12,8 @@ from app.modules.execution.ownership import ExecutionOwnershipContext
 # Non-empty namespaces are reserved for future subgraphs.
 DEFAULT_CHECKPOINT_NS = ""
 WORKFLOW_NAMESPACE = "research_v1"
+GRAPH_VERSION = "research_v1.0"
+SUPPORTED_GRAPH_VERSIONS = frozenset({GRAPH_VERSION})
 
 
 def derive_thread_id(
@@ -44,6 +46,7 @@ class WorkflowIdentity:
     thread_id: str
     checkpoint_ns: str = DEFAULT_CHECKPOINT_NS
     workflow_namespace: str = WORKFLOW_NAMESPACE
+    graph_version: str = GRAPH_VERSION
     ownership: ExecutionOwnershipContext | None = None
 
     def to_runnable_config(self, *, recursion_limit: int) -> dict[str, Any]:
@@ -61,6 +64,7 @@ class WorkflowIdentity:
         """Return compact, JSON-serializable audit metadata stamped onto checkpoints."""
         meta: dict[str, Any] = {
             "workflow_namespace": self.workflow_namespace,
+            "graph_version": self.graph_version,
             "workflow_mode": "agentic",
             "investigation_id": str(self.investigation_id),
             "execution_id": str(self.execution_id) if self.execution_id else None,

@@ -6,6 +6,8 @@ from app.modules.research.checkpointing.fenced_saver import (
 )
 from app.modules.research.checkpointing.identity import (
     DEFAULT_CHECKPOINT_NS,
+    GRAPH_VERSION,
+    SUPPORTED_GRAPH_VERSIONS,
     WORKFLOW_NAMESPACE,
     WorkflowIdentity,
     build_workflow_identity,
@@ -17,6 +19,13 @@ from app.modules.research.checkpointing.manager import (
     get_checkpoint_manager,
     initialize_checkpointer,
     reset_checkpointer_for_tests,
+)
+from app.modules.research.checkpointing.recovery import (
+    CheckpointFailureReason,
+    CheckpointInspectionResult,
+    CheckpointRecoveryDecision,
+    CheckpointRecoveryError,
+    inspect_checkpoint_for_recovery,
 )
 from app.modules.research.checkpointing.schema import (
     CHECKPOINT_TABLES,
@@ -30,10 +39,16 @@ from app.modules.research.checkpointing.schema import (
 
 __all__ = [
     "CHECKPOINT_TABLES",
+    "CheckpointFailureReason",
+    "CheckpointInspectionResult",
+    "CheckpointRecoveryDecision",
+    "CheckpointRecoveryError",
     "DEFAULT_CHECKPOINT_NS",
     "FencedGuardCheckpointSaver",
     "FencedPostgresCheckpointSaver",
+    "GRAPH_VERSION",
     "PostgresCheckpointManager",
+    "SUPPORTED_GRAPH_VERSIONS",
     "WORKFLOW_NAMESPACE",
     "build_workflow_identity",
     "check_checkpoint_schema_ready",
@@ -44,6 +59,7 @@ __all__ = [
     "ensure_checkpoint_schema",
     "get_checkpoint_manager",
     "initialize_checkpointer",
+    "inspect_checkpoint_for_recovery",
     "is_postgresql_url",
     "normalize_psycopg_conninfo",
     "reset_checkpointer_for_tests",
