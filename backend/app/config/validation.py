@@ -155,6 +155,20 @@ def validate_settings(settings: Settings) -> None:
         errors.append("AGENTIC_STRUCTURED_OUTPUT_RETRIES must be between 1 and 5")
     if settings.AGENTIC_MODEL_TIMEOUT_SECONDS <= 0:
         errors.append("AGENTIC_MODEL_TIMEOUT_SECONDS must be greater than 0")
+    if settings.AGENTIC_CHECKPOINT_POOL_MIN_SIZE < 0:
+        errors.append("AGENTIC_CHECKPOINT_POOL_MIN_SIZE must be greater than or equal to 0")
+    if settings.AGENTIC_CHECKPOINT_POOL_MAX_SIZE < 1:
+        errors.append("AGENTIC_CHECKPOINT_POOL_MAX_SIZE must be greater than or equal to 1")
+    if settings.AGENTIC_CHECKPOINT_POOL_MIN_SIZE > settings.AGENTIC_CHECKPOINT_POOL_MAX_SIZE:
+        errors.append(
+            "AGENTIC_CHECKPOINT_POOL_MIN_SIZE must be <= AGENTIC_CHECKPOINT_POOL_MAX_SIZE"
+        )
+    if settings.AGENTIC_CHECKPOINT_POOL_TIMEOUT <= 0:
+        errors.append("AGENTIC_CHECKPOINT_POOL_TIMEOUT must be greater than 0")
+    if settings.AGENTIC_CHECKPOINT_ENABLED:
+        db_scheme = urlparse(settings.DATABASE_URL).scheme
+        if db_scheme not in ("postgresql", "postgresql+psycopg", "postgresql+asyncpg"):
+            errors.append("AGENTIC_CHECKPOINT_ENABLED requires a PostgreSQL DATABASE_URL")
 
     # --- Request size limits ---
     if settings.MAX_REQUEST_SIZE <= 0:

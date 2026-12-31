@@ -187,6 +187,10 @@ class Settings(BaseSettings):
     AGENTIC_MAX_SEARCH_QUERIES: int = 3
     AGENTIC_STRUCTURED_OUTPUT_RETRIES: int = 2
     AGENTIC_MODEL_TIMEOUT_SECONDS: float = 120.0
+    AGENTIC_CHECKPOINT_ENABLED: bool = False
+    AGENTIC_CHECKPOINT_POOL_MIN_SIZE: int = 1
+    AGENTIC_CHECKPOINT_POOL_MAX_SIZE: int = 5
+    AGENTIC_CHECKPOINT_POOL_TIMEOUT: float = 10.0
 
     # ------------------------------------------------------------------
     # Metrics

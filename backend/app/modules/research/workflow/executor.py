@@ -7,6 +7,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
+
 from app.config import get_settings
 from app.config.settings import parse_retrieval_providers
 from app.core.llm.base import BaseLLMProvider
@@ -16,6 +18,10 @@ from app.modules.research.agents.refinement import QueryRefinementAgent
 from app.modules.research.agents.structured_llm import StructuredLLMRunner
 from app.modules.research.agents.sufficiency import EvidenceSufficiencyAgent
 from app.modules.research.agents.synthesis import ResearchSynthesisAgent
+from app.modules.research.checkpointing.identity import (
+    DEFAULT_CHECKPOINT_NS,
+    build_workflow_identity,
+)
 from app.modules.research.validation.citation_verifier import CitationVerifier
 from app.modules.research.workflow.graph import build_research_workflow_graph
 from app.modules.research.workflow.nodes import AgenticWorkflowDependencies
@@ -43,6 +49,8 @@ class AgenticWorkflowResult:
     failure_reason: str | None
     error_message: str | None
     duration_seconds: float
+    thread_id: str | None = None
+    checkpoint_ns: str = DEFAULT_CHECKPOINT_NS
 
 
 def build_default_workflow_dependencies(
@@ -89,9 +97,15 @@ def build_default_workflow_dependencies(
 class AgenticWorkflowExecutor:
     """Executes one bounded LangGraph research run with hard iteration/recursion caps."""
 
-    def __init__(self, deps: AgenticWorkflowDependencies) -> None:
+    def __init__(
+        self,
+        deps: AgenticWorkflowDependencies,
+        *,
+        checkpointer: BaseCheckpointSaver[Any] | None = None,
+    ) -> None:
         self._deps = deps
-        self._compiled = build_research_workflow_graph(deps)
+        self._checkpointer = checkpointer
+        self._compiled = build_research_workflow_graph(deps, checkpointer=checkpointer)
 
     async def run(
         self,
@@ -122,11 +136,27 @@ class AgenticWorkflowExecutor:
         # Defense-in-depth LangGraph step limit consistent with actual node topology:
         # 1 plan + (max_refinements + 1) * discover/suff + max_refinements * refine + 3 finish
         max_steps = max(20, 8 + (max_refinements * 4))
+        identity = build_workflow_identity(
+            investigation_id=investigation_id,
+            execution_id=execution_id,
+            ownership=self._deps.ownership,
+            ownership_version=ownership_version,
+            owner_token=owner_token,
+            attempt_number=attempt_number,
+        )
+        invoke_config: dict[str, Any] = (
+            identity.to_runnable_config(recursion_limit=max_steps)
+            if self._checkpointer is not None
+            else {"recursion_limit": max_steps}
+        )
+
         start = time.monotonic()
         logger.info(
             "agentic_workflow_started",
             execution_id=str(execution_id) if execution_id else None,
             investigation_id=str(investigation_id),
+            checkpoint_enabled=self._checkpointer is not None,
+            thread_id=identity.thread_id if self._checkpointer is not None else None,
             max_refinements=max_refinements,
             paper_limit=paper_limit,
             recursion_limit=max_steps,
@@ -134,7 +164,7 @@ class AgenticWorkflowExecutor:
 
         final_raw = await self._compiled.ainvoke(
             initial_state,
-            config={"recursion_limit": max_steps},
+            config=invoke_config,  # type: ignore[arg-type]
         )
         duration = round(time.monotonic() - start, 3)
 
@@ -152,6 +182,8 @@ class AgenticWorkflowExecutor:
             "agentic_workflow_finished",
             execution_id=str(execution_id) if execution_id else None,
             investigation_id=str(investigation_id),
+            checkpoint_enabled=self._checkpointer is not None,
+            thread_id=identity.thread_id if self._checkpointer is not None else None,
             terminal_outcome=outcome.value,
             duration_seconds=duration,
             total_tokens=usage.total_tokens,
@@ -166,4 +198,6 @@ class AgenticWorkflowExecutor:
             failure_reason=final_raw.get("failure_reason"),
             error_message=final_raw.get("error_message"),
             duration_seconds=duration,
+            thread_id=identity.thread_id if self._checkpointer is not None else None,
+            checkpoint_ns=identity.checkpoint_ns,
         )

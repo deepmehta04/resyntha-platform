@@ -23,7 +23,9 @@ dependencies = [
     "httpx",
     "groq",
     "langgraph>=1.3,<2.0",
+    "langgraph-checkpoint-postgres>=3.3,<4.0",
     "langchain-core>=1.9,<2.0",
+    "psycopg-pool>=3.2,<4.0",
     "pgvector",
     "numpy",
 ]

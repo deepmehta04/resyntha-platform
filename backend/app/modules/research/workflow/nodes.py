@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from collections.abc import Callable
@@ -127,6 +128,10 @@ def _check_guard(deps: AgenticWorkflowDependencies, state: AgenticResearchState)
                 raise ExecutionCancelledError(uuid.UUID(exec_raw))
 
 
+async def _acheck_guard(deps: AgenticWorkflowDependencies, state: AgenticResearchState) -> None:
+    await asyncio.to_thread(_check_guard, deps, state)
+
+
 def _dedup_paper_key(paper: Paper) -> str:
     if paper.doi and paper.doi.strip():
         return f"doi:{paper.doi.strip().lower()}"
@@ -181,7 +186,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
     """Create typed async node callables closing over ``deps``."""
 
     async def plan_research(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
 
@@ -209,7 +214,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         }
 
     async def discover_literature(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
 
@@ -236,7 +241,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         failed_provider_names: list[str] = []
 
         for query in pending:
-            _check_guard(deps, state)
+            await _acheck_guard(deps, state)
             norm = " ".join(query.strip().lower().split())
             if not norm or norm in executed_norm:
                 continue
@@ -293,14 +298,18 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
             validated_papers.extend(val_result.validated_papers)
 
             # Scoped DB transaction ONLY for deterministic Paper persistence under fence.
-            _check_guard(deps, state)
-            with deps.session_factory() as db:
-                exec_id = ctx.execution_id
-                if exec_id and is_execution_cancelled(db, exec_id):
-                    raise ExecutionCancelledError(exec_id)
-                paper_service = PaperService(db, ownership=deps.ownership)
-                dtos = [PaperDTO.model_validate(p.model_dump()) for p in collected_papers]
-                persisted_ids = paper_service.persist_retrieved_papers(ctx.investigation_id, dtos)
+            await _acheck_guard(deps, state)
+
+            def _persist_papers_sync() -> list[uuid.UUID]:
+                with deps.session_factory() as db:
+                    exec_id = ctx.execution_id
+                    if exec_id and is_execution_cancelled(db, exec_id):
+                        raise ExecutionCancelledError(exec_id)
+                    paper_service = PaperService(db, ownership=deps.ownership)
+                    dtos = [PaperDTO.model_validate(p.model_dump()) for p in collected_papers]
+                    return paper_service.persist_retrieved_papers(ctx.investigation_id, dtos)
+
+            persisted_ids = await asyncio.to_thread(_persist_papers_sync)
 
             used_val_indices: set[int] = set()
             val_entries = list(val_result.validated_papers)
@@ -359,7 +368,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         }
 
     async def evaluate_sufficiency(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
 
@@ -405,7 +414,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         }
 
     async def refine_queries(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
 
@@ -463,7 +472,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         }
 
     async def synthesize_research(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
 
@@ -499,7 +508,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         }
 
     async def validate_citations(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
 
@@ -512,14 +521,18 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         # AND attached in DB to the current investigation (prevents cross-investigation
         # leaks and prevents citing un-supplied corpus history).
         supplied_ids = {uuid.UUID(pid) for pid in (state.get("synthesis_evidence_ids") or [])}
-        with deps.session_factory() as db:
-            db_investigation_ids = set(
-                db.scalars(
-                    select(InvestigationPaper.paper_id).where(
-                        InvestigationPaper.investigation_id == ctx.investigation_id
-                    )
-                ).all()
-            )
+
+        def _load_investigation_paper_ids_sync() -> set[uuid.UUID]:
+            with deps.session_factory() as db:
+                return set(
+                    db.scalars(
+                        select(InvestigationPaper.paper_id).where(
+                            InvestigationPaper.investigation_id == ctx.investigation_id
+                        )
+                    ).all()
+                )
+
+        db_investigation_ids = await asyncio.to_thread(_load_investigation_paper_ids_sync)
         known_ids = [pid for pid in supplied_ids if pid in db_investigation_ids]
 
         ver_out = deps.citation_verifier.verify_synthesis(
@@ -558,7 +571,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         }
 
     async def persist_artifacts(state: AgenticResearchState) -> dict[str, Any]:
-        _check_guard(deps, state)
+        await _acheck_guard(deps, state)
         start = time.monotonic()
         ctx = _context_from_state(state)
         now_iso = datetime.now(UTC).isoformat()
@@ -576,152 +589,159 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
             else:
                 outcome_str = WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE.value
 
-        with deps.session_factory() as db:
-            if ctx.execution_id and is_execution_cancelled(db, ctx.execution_id):
-                raise ExecutionCancelledError(ctx.execution_id)
+        def _persist_artifacts_sync() -> dict[str, str]:
+            local_ids = dict(persisted_ids)
+            with deps.session_factory() as db:
+                if ctx.execution_id and is_execution_cancelled(db, ctx.execution_id):
+                    raise ExecutionCancelledError(ctx.execution_id)
 
-            artifact_svc = ArtifactService(db, ownership=deps.ownership)
+                artifact_svc = ArtifactService(db, ownership=deps.ownership)
 
-            if state.get("plan") is not None:
-                plan_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.EXECUTION_PLAN,
-                        subtype="research_plan",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "workflow_mode": "agentic",
-                            "plan": state["plan"],
-                            "executed_queries": state["executed_queries"],
-                            "refinement_history": state["refinement_history"],
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=ArtifactStatus.READY,
-                )
-                persisted_ids["research_plan"] = str(plan_art.id)
+                if state.get("plan") is not None:
+                    plan_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.EXECUTION_PLAN,
+                            subtype="research_plan",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "workflow_mode": "agentic",
+                                "plan": state["plan"],
+                                "executed_queries": state["executed_queries"],
+                                "refinement_history": state["refinement_history"],
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=ArtifactStatus.READY,
+                    )
+                    local_ids["research_plan"] = str(plan_art.id)
 
-            if state.get("paper_ids"):
-                paper_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.PAPER_COLLECTION,
-                        subtype="default",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "paper_count": len(state["paper_ids"]),
-                            "paper_ids": state["paper_ids"],
-                            "queries_executed": state["executed_queries"],
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=ArtifactStatus.READY,
-                )
-                persisted_ids["paper_collection"] = str(paper_art.id)
+                if state.get("paper_ids"):
+                    paper_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.PAPER_COLLECTION,
+                            subtype="default",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "paper_count": len(state["paper_ids"]),
+                                "paper_ids": state["paper_ids"],
+                                "queries_executed": state["executed_queries"],
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=ArtifactStatus.READY,
+                    )
+                    local_ids["paper_collection"] = str(paper_art.id)
 
-            if state.get("validation_summary") is not None:
-                val_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.VALIDATED_COLLECTION,
-                        subtype="default",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "summary": state["validation_summary"],
-                            "validated_papers": state["validated_papers"],
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=ArtifactStatus.READY,
-                )
-                persisted_ids["validated_collection"] = str(val_art.id)
+                if state.get("validation_summary") is not None:
+                    val_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.VALIDATED_COLLECTION,
+                            subtype="default",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "summary": state["validation_summary"],
+                                "validated_papers": state["validated_papers"],
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=ArtifactStatus.READY,
+                    )
+                    local_ids["validated_collection"] = str(val_art.id)
 
-            if state.get("sufficiency") is not None:
-                suff_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.VALIDATED_COLLECTION,
-                        subtype="sufficiency_assessment",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "sufficiency": state["sufficiency"],
-                            "refinement_iteration": state["refinement_iteration"],
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=ArtifactStatus.READY,
-                )
-                persisted_ids["sufficiency_assessment"] = str(suff_art.id)
+                if state.get("sufficiency") is not None:
+                    suff_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.VALIDATED_COLLECTION,
+                            subtype="sufficiency_assessment",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "sufficiency": state["sufficiency"],
+                                "refinement_iteration": state["refinement_iteration"],
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=ArtifactStatus.READY,
+                    )
+                    local_ids["sufficiency_assessment"] = str(suff_art.id)
 
-            if state.get("citation_verification") is not None:
-                cit = CitationVerificationOutput.model_validate(state["citation_verification"])
-                cit_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.VALIDATED_COLLECTION,
-                        subtype="citation_verification",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "validated": cit.unsupported_count == 0,
-                            "verification": state["citation_verification"],
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=(
-                        ArtifactStatus.FAILED if cit.unsupported_count > 0 else ArtifactStatus.READY
-                    ),
-                )
-                persisted_ids["citation_verification"] = str(cit_art.id)
+                if state.get("citation_verification") is not None:
+                    cit = CitationVerificationOutput.model_validate(state["citation_verification"])
+                    cit_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.VALIDATED_COLLECTION,
+                            subtype="citation_verification",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "validated": cit.unsupported_count == 0,
+                                "verification": state["citation_verification"],
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=(
+                            ArtifactStatus.FAILED
+                            if cit.unsupported_count > 0
+                            else ArtifactStatus.READY
+                        ),
+                    )
+                    local_ids["citation_verification"] = str(cit_art.id)
 
-            # Persist FINAL_REPORT only when citation verification succeeded or
-            # when explicitly recording an exhausted insufficient-evidence outcome.
-            # Hallucinated synthesis (VALIDATION_FAILED) must NEVER be marked READY.
-            if outcome_str == WorkflowTerminalOutcome.SUCCEEDED.value:
-                report_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.FINAL_REPORT,
-                        subtype="agentic_synthesis",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "workflow_mode": "agentic",
-                            "terminal_outcome": outcome_str,
-                            "validated": True,
-                            "insufficient_evidence": False,
-                            "synthesis": state["synthesis"],
-                            "citation_verification": state["citation_verification"],
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=ArtifactStatus.READY,
-                )
-                persisted_ids["final_report"] = str(report_art.id)
-            elif outcome_str == WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE.value:
-                suff_payload = state.get("sufficiency") or {}
-                report_art = artifact_svc.create_artifact(
-                    investigation_id=ctx.investigation_id,
-                    request=CreateArtifactRequest(
-                        artifact_type=ArtifactType.FINAL_REPORT,
-                        subtype="agentic_synthesis",
-                        execution_id=ctx.execution_id,
-                        payload={
-                            "workflow_mode": "agentic",
-                            "terminal_outcome": outcome_str,
-                            "validated": True,
-                            "insufficient_evidence": True,
-                            "rationale": suff_payload.get(
-                                "rationale",
-                                "Evidence remained insufficient after bounded refinement.",
-                            ),
-                            "uncovered_questions": suff_payload.get("uncovered_questions", []),
-                            "missing_aspects": suff_payload.get("missing_aspects", []),
-                            "synthesis": None,
-                            "generated_at": now_iso,
-                        },
-                    ),
-                    status=ArtifactStatus.READY,
-                )
-                persisted_ids["final_report"] = str(report_art.id)
+                # Persist FINAL_REPORT only when citation verification succeeded or
+                # when explicitly recording an exhausted insufficient-evidence outcome.
+                # Hallucinated synthesis (VALIDATION_FAILED) must NEVER be marked READY.
+                if outcome_str == WorkflowTerminalOutcome.SUCCEEDED.value:
+                    report_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.FINAL_REPORT,
+                            subtype="agentic_synthesis",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "workflow_mode": "agentic",
+                                "terminal_outcome": outcome_str,
+                                "validated": True,
+                                "insufficient_evidence": False,
+                                "synthesis": state["synthesis"],
+                                "citation_verification": state["citation_verification"],
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=ArtifactStatus.READY,
+                    )
+                    local_ids["final_report"] = str(report_art.id)
+                elif outcome_str == WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE.value:
+                    suff_payload = state.get("sufficiency") or {}
+                    report_art = artifact_svc.create_artifact(
+                        investigation_id=ctx.investigation_id,
+                        request=CreateArtifactRequest(
+                            artifact_type=ArtifactType.FINAL_REPORT,
+                            subtype="agentic_synthesis",
+                            execution_id=ctx.execution_id,
+                            payload={
+                                "workflow_mode": "agentic",
+                                "terminal_outcome": outcome_str,
+                                "validated": True,
+                                "insufficient_evidence": True,
+                                "rationale": suff_payload.get(
+                                    "rationale",
+                                    "Evidence remained insufficient after bounded refinement.",
+                                ),
+                                "uncovered_questions": suff_payload.get("uncovered_questions", []),
+                                "missing_aspects": suff_payload.get("missing_aspects", []),
+                                "synthesis": None,
+                                "generated_at": now_iso,
+                            },
+                        ),
+                        status=ArtifactStatus.READY,
+                    )
+                    local_ids["final_report"] = str(report_art.id)
+            return local_ids
+
+        persisted_ids = await asyncio.to_thread(_persist_artifacts_sync)
 
         logger.info(
             "workflow_artifacts_persisted",

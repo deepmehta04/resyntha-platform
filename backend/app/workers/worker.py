@@ -10,6 +10,7 @@ from arq.connections import RedisSettings
 
 from app.config import get_settings
 from app.modules.execution.recovery import recover_stale_executions_with_session
+from app.modules.research.checkpointing import close_checkpointer, initialize_checkpointer
 from app.observability.logger import get_logger
 from app.workers.retrieval_job import retrieval_job
 
@@ -49,9 +50,24 @@ def _redis_settings() -> RedisSettings | None:
     return RedisSettings.from_dsn(url)
 
 
+async def startup_worker(_ctx: dict) -> None:
+    """Initialize process-wide worker infrastructure (optional PG checkpointer)."""
+    current_settings = get_settings()
+    mgr = await initialize_checkpointer(current_settings)
+    if mgr is not None:
+        logger.info("worker_checkpointer_initialized")
+
+
+async def shutdown_worker(_ctx: dict) -> None:
+    """Cleanly release worker infrastructure pools on shutdown."""
+    await close_checkpointer()
+
+
 class WorkerSettings:
     """ARQ worker settings — referenced by ``arq`` CLI and programmatic runner."""
 
+    on_startup = startup_worker
+    on_shutdown = shutdown_worker
     functions = [retrieval_job]
     cron_jobs = [cron(recover_stale_executions_job, second=0)]
     redis_settings = _redis_settings()
