@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
@@ -15,8 +18,10 @@ from app.modules.research.workflow.state import AgenticResearchState
 
 def build_research_workflow_graph(
     deps: AgenticWorkflowDependencies,
+    *,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
 ) -> CompiledStateGraph[AgenticResearchState, None, AgenticResearchState, AgenticResearchState]:
-    """Build and compile the bounded LangGraph workflow without persistent checkpoints."""
+    """Build and compile the bounded LangGraph workflow with optional checkpointing."""
     nodes = build_nodes(deps)
     graph = StateGraph(AgenticResearchState)
 
@@ -47,4 +52,4 @@ def build_research_workflow_graph(
     graph.add_edge("validate_citations", "persist_artifacts")
     graph.add_edge("persist_artifacts", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

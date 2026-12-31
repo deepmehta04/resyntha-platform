@@ -10,6 +10,7 @@ from __future__ import annotations
 from app.config import Settings, get_settings, validate_settings
 from app.config.constants import BUILD_TIME, GIT_COMMIT, PYTHON_VERSION
 from app.infrastructure.redis import initialize_redis
+from app.modules.research.checkpointing import initialize_checkpointer
 from app.observability.logger import get_logger
 
 logger = get_logger(__name__)
@@ -69,6 +70,12 @@ async def initialize_services(settings: Settings | None = None) -> None:
             logger.warning("redis_initialization_failed")
     else:
         logger.info("redis_disabled_no_url")
+
+    if settings.AGENTIC_CHECKPOINT_ENABLED:
+        await initialize_checkpointer(settings)
+        logger.info("langgraph_checkpointer_initialized")
+    else:
+        logger.info("langgraph_checkpointer_disabled")
 
     worker_status = "enabled" if settings.REDIS_URL else "disabled"
     logger.info("worker_status", status=worker_status)

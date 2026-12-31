@@ -65,6 +65,11 @@ from app.modules.investigation.timeline.models import (
 from app.modules.investigation.timeline.service import TimelineService
 from app.modules.paper.repository.repository import PaperRepository
 from app.modules.paper.service.service import PaperService
+from app.modules.research.checkpointing import (
+    build_workflow_identity,
+    get_checkpoint_manager,
+    initialize_checkpointer,
+)
 from app.modules.research.workflow import (
     AgenticWorkflowExecutor,
     WorkflowTerminalOutcome,
@@ -590,7 +595,38 @@ async def retrieval_job(
                 ownership=ownership,
                 guard_fn=_guard_execution,
             )
-            executor = AgenticWorkflowExecutor(agentic_deps)
+
+            checkpointer = None
+            checkpoint_enabled = bool(settings.AGENTIC_CHECKPOINT_ENABLED)
+            if checkpoint_enabled:
+                mgr = get_checkpoint_manager()
+                if mgr is None:
+                    mgr = await initialize_checkpointer(settings)
+                if mgr is None:
+                    raise PipelineException(
+                        "AGENTIC_CHECKPOINT_ENABLED=true but checkpointer failed to initialize"
+                    )
+                identity = build_workflow_identity(
+                    investigation_id=investigation_id,
+                    execution_id=execution_id,
+                    ownership=ownership,
+                )
+
+                def _fast_abort_check() -> None:
+                    if ownership_lost_event.is_set():
+                        raise StaleOwnershipError(
+                            execution_id,
+                            owner_token=ownership.owner_token,
+                            expected_version=ownership.ownership_version,
+                            reason="heartbeat_lost",
+                        )
+
+                checkpointer = mgr.create_execution_saver(
+                    identity=identity,
+                    fast_abort_check=_fast_abort_check,
+                )
+
+            executor = AgenticWorkflowExecutor(agentic_deps, checkpointer=checkpointer)
             workflow_task = asyncio.create_task(
                 executor.run(
                     investigation_id=investigation_id,
@@ -630,6 +666,9 @@ async def retrieval_job(
             elapsed = (datetime.now(UTC) - start).total_seconds()
             agentic_meta = {
                 "workflow_mode": "agentic",
+                "checkpoint_enabled": checkpoint_enabled,
+                "thread_id": workflow_result.thread_id,
+                "checkpoint_ns": workflow_result.checkpoint_ns,
                 "terminal_outcome": workflow_result.terminal_outcome.value,
                 "token_usage": workflow_result.token_usage.model_dump(),
                 "persisted_artifact_ids": workflow_result.persisted_artifact_ids,
