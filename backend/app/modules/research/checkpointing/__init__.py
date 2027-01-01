@@ -26,6 +26,7 @@ from app.modules.research.checkpointing.recovery import (
     CheckpointRecoveryDecision,
     CheckpointRecoveryError,
     inspect_checkpoint_for_recovery,
+    verify_completed_checkpoint_artifacts,
 )
 from app.modules.research.checkpointing.schema import (
     CHECKPOINT_TABLES,
@@ -63,5 +64,6 @@ __all__ = [
     "is_postgresql_url",
     "normalize_psycopg_conninfo",
     "reset_checkpointer_for_tests",
+    "verify_completed_checkpoint_artifacts",
     "WorkflowIdentity",
 ]

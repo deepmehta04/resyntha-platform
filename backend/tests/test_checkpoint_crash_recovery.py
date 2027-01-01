@@ -11,7 +11,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
+import psycopg_pool
 import pytest
+from arq import Retry
 from psycopg.rows import dict_row
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
@@ -27,9 +29,12 @@ from app.modules.paper.domain.models import InvestigationPaper, PaperSource
 from app.modules.research.checkpointing import (
     CheckpointFailureReason,
     CheckpointRecoveryDecision,
+    FencedPostgresCheckpointSaver,
+    build_workflow_identity,
     close_checkpointer,
     derive_thread_id,
     ensure_checkpoint_schema,
+    get_checkpoint_manager,
     initialize_checkpointer,
     normalize_psycopg_conninfo,
     reset_checkpointer_for_tests,
@@ -1138,3 +1143,589 @@ class TestPostgreSQLCheckpointCrashRecovery:
             self._delete_thread_rows(pg_url, t1)
             for t in t2_holder:
                 self._delete_thread_rows(pg_url, t)
+
+    def test_transient_checkpoint_store_errors_retry_without_corrupting_or_restarting(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings_cp = self._configure_worker(pg_url, pg_factory, monkeypatch)
+        with pg_factory() as db:
+            inv, execution = _seed(db, exec_status=ExecutionStatus.PENDING)
+            inv_id, exec_id = inv.id, execution.id
+        thread_id = derive_thread_id(exec_id, investigation_id=inv_id)
+        query = "transient store outage audit"
+        p = _paper("Store Outage Paper", "store-outage-1")
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.RetrievalService",
+            lambda *_a, **_kw: RetrievalService(providers=[_FakeRetrievalProvider({query: [p]})]),
+        )
+
+        # 1. Crash after plan_research commits checkpoint.
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create",
+            lambda *_a, **_kw: _RecordingLLM(
+                _standard_responses(query), fail_on="_RawSufficiencyPayload"
+            ),
+        )
+
+        async def _run_initial() -> None:
+            await initialize_checkpointer(settings_cp)
+            try:
+                with pytest.raises(Retry):
+                    await retrieval_job(
+                        {"job_try": 1, "job_id": "tso-1"}, exec_id, inv_id, query, 5
+                    )
+            finally:
+                await close_checkpointer()
+
+        try:
+            asyncio.run(_run_initial())
+            _expire_and_clear_retry(pg_factory, exec_id)
+
+            # 2. Inject psycopg.OperationalError during aget_tuple -> must raise Retry (not FAILED/START_FRESH).
+            orig_aget_tuple = FencedPostgresCheckpointSaver.aget_tuple
+
+            async def _failing_aget_tuple_op(self_saver, config):
+                raise psycopg.OperationalError("simulated transient PG disconnect")
+
+            monkeypatch.setattr(FencedPostgresCheckpointSaver, "aget_tuple", _failing_aget_tuple_op)
+            llm_should_not_run = _RecordingLLM(_standard_responses(query))
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: llm_should_not_run,
+            )
+
+            async def _run_transient_op() -> None:
+                await initialize_checkpointer(settings_cp)
+                try:
+                    with pytest.raises(Retry):
+                        await retrieval_job(
+                            {"job_try": 1, "job_id": "tso-2"}, exec_id, inv_id, query, 5
+                        )
+                finally:
+                    await close_checkpointer()
+
+            asyncio.run(_run_transient_op())
+            assert llm_should_not_run.calls == []
+            with pg_factory() as db:
+                row = ExecutionService(db).get_execution(exec_id)
+                assert row is not None
+                assert row.status == ExecutionStatus.RUNNING
+                assert row.failure_reason is None
+            _expire_and_clear_retry(pg_factory, exec_id)
+
+            # 3. Restore aget_tuple, inject PoolTimeout in aget_state -> also retries cleanly.
+            monkeypatch.setattr(FencedPostgresCheckpointSaver, "aget_tuple", orig_aget_tuple)
+            from langgraph.pregel import Pregel
+
+            async def _failing_aget_state_pool(self_pregel, config, **kw):
+                raise psycopg_pool.PoolTimeout("simulated transient pool exhaustion")
+
+            orig_aget_state = Pregel.aget_state
+            monkeypatch.setattr(Pregel, "aget_state", _failing_aget_state_pool)
+
+            async def _run_transient_pool() -> None:
+                await initialize_checkpointer(settings_cp)
+                try:
+                    with pytest.raises(Retry):
+                        await retrieval_job(
+                            {"job_try": 2, "job_id": "tso-3"}, exec_id, inv_id, query, 5
+                        )
+                finally:
+                    await close_checkpointer()
+
+            asyncio.run(_run_transient_pool())
+            assert llm_should_not_run.calls == []
+            with pg_factory() as db:
+                row = ExecutionService(db).get_execution(exec_id)
+                assert row is not None and row.status == ExecutionStatus.RUNNING
+            _expire_and_clear_retry(pg_factory, exec_id)
+
+            # 4. Restore store health -> resumes from discover_literature result without re-planning.
+            monkeypatch.setattr(Pregel, "aget_state", orig_aget_state)
+            llm_resume = _RecordingLLM(_standard_responses(query))
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: llm_resume,
+            )
+
+            async def _run_resume() -> None:
+                await initialize_checkpointer(settings_cp)
+                try:
+                    await retrieval_job(
+                        {"job_try": 3, "job_id": "tso-4"}, exec_id, inv_id, query, 5
+                    )
+                finally:
+                    await close_checkpointer()
+
+            asyncio.run(_run_resume())
+            assert llm_resume.calls == ["_RawSufficiencyPayload", "_RawSynthesisPayload"]
+            with pg_factory() as db:
+                row = ExecutionService(db).get_execution(exec_id)
+                assert row is not None and row.status == ExecutionStatus.COMPLETED
+                assert (
+                    row.metadata.get("recovery_decision")
+                    == CheckpointRecoveryDecision.RESUME_INCOMPLETE.value
+                )
+        finally:
+            self._delete_thread_rows(pg_url, thread_id)
+
+    def test_semantic_invariants_and_missing_state_fields_fail_as_corrupted(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings_cp = self._configure_worker(pg_url, pg_factory, monkeypatch)
+        query = "semantic corruption check"
+        p = _paper("Semantic Audit Paper", "sem-1")
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.RetrievalService",
+            lambda *_a, **_kw: RetrievalService(providers=[_FakeRetrievalProvider({query: [p]})]),
+        )
+
+        threads: list[str] = []
+        try:
+            cases: list[tuple[str, str]] = [
+                ("missing_key", "plan"),
+                ("bad_bool_int", "refinement_iteration"),
+                ("outcome_contradiction", "succeeded_without_synthesis"),
+            ]
+            exec_ids: list[tuple[uuid.UUID, str]] = []
+            for label, _ in cases:
+                with pg_factory() as db:
+                    inv, execution = _seed(db, exec_status=ExecutionStatus.PENDING)
+                    eid, iid = execution.id, inv.id
+                threads.append(derive_thread_id(eid, investigation_id=iid))
+                exec_ids.append((eid, label))
+
+                monkeypatch.setattr(
+                    "app.workers.retrieval_job.ProviderFactory.create",
+                    lambda *_a, **_kw: _RecordingLLM(
+                        _standard_responses(query), fail_on="_RawSufficiencyPayload"
+                    ),
+                )
+
+                async def _seed_ckpt(e_id=eid, i_id=iid, lbl=label) -> None:
+                    await initialize_checkpointer(settings_cp)
+                    try:
+                        with pytest.raises(Retry):
+                            await retrieval_job(
+                                {"job_try": 1, "job_id": f"sem-{lbl}"}, e_id, i_id, query, 5
+                            )
+                    finally:
+                        await close_checkpointer()
+
+                asyncio.run(_seed_ckpt())
+                _expire_and_clear_retry(pg_factory, eid)
+
+                t_id = derive_thread_id(eid, investigation_id=iid)
+                if label == "missing_key":
+                    self._pg_exec(
+                        pg_url,
+                        "UPDATE checkpoints SET checkpoint = jsonb_set("
+                        "  checkpoint, '{channel_values}', (checkpoint->'channel_values') - 'plan'"
+                        ") WHERE thread_id = %s",
+                        (t_id,),
+                    )
+                    self._pg_exec(
+                        pg_url,
+                        "DELETE FROM checkpoint_blobs WHERE thread_id = %s AND channel = 'plan'",
+                        (t_id,),
+                    )
+                elif label == "bad_bool_int":
+                    self._pg_exec(
+                        pg_url,
+                        "UPDATE checkpoints SET checkpoint = jsonb_set("
+                        "  checkpoint, '{channel_values,refinement_iteration}', 'true'::jsonb"
+                        ") WHERE thread_id = %s",
+                        (t_id,),
+                    )
+                elif label == "outcome_contradiction":
+                    # Completed checkpoint claiming succeeded while synthesis is NULL and no citation_verification
+                    self._pg_exec(
+                        pg_url,
+                        "UPDATE checkpoints SET checkpoint = jsonb_set("
+                        "  checkpoint, '{channel_values,terminal_outcome}', '\"succeeded\"'::jsonb"
+                        ") WHERE thread_id = %s",
+                        (t_id,),
+                    )
+
+            for eid, _lbl in exec_ids:
+                with pg_factory() as db:
+                    row = ExecutionService(db).get_execution(eid)
+                    assert row is not None
+                    iid = row.investigation_id
+
+                llm_none = _RecordingLLM({})
+                monkeypatch.setattr(
+                    "app.workers.retrieval_job.ProviderFactory.create",
+                    lambda *_a, **_kw: llm_none,
+                )
+
+                async def _recover_tampered(e_id=eid, i_id=iid) -> None:
+                    await initialize_checkpointer(settings_cp)
+                    try:
+                        await retrieval_job(
+                            {"job_try": 1, "job_id": f"sem-rec-{e_id}"}, e_id, i_id, query, 5
+                        )
+                    finally:
+                        await close_checkpointer()
+
+                asyncio.run(_recover_tampered())
+                assert llm_none.calls == []
+                with pg_factory() as db:
+                    failed = ExecutionService(db).get_execution(eid)
+                    assert failed is not None
+                    assert failed.status == ExecutionStatus.FAILED
+                    assert failed.failure_reason == CheckpointFailureReason.MALFORMED.value
+        finally:
+            for tid in threads:
+                self._delete_thread_rows(pg_url, tid)
+
+    def test_pending_writes_recovery_after_interrupted_node_writes_in_postgresql(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings_cp = self._configure_worker(pg_url, pg_factory, monkeypatch)
+        with pg_factory() as db:
+            inv, execution = _seed(db, exec_status=ExecutionStatus.PENDING)
+            inv_id, exec_id = inv.id, execution.id
+        thread_id = derive_thread_id(exec_id, investigation_id=inv_id)
+        query = "pending writes durability audit"
+        p = _paper("Pending Writes Paper", "pw-1")
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.RetrievalService",
+            lambda *_a, **_kw: RetrievalService(providers=[_FakeRetrievalProvider({query: [p]})]),
+        )
+
+        # Crash inside _RawSufficiencyPayload after discover_literature saved checkpoint.
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create",
+            lambda *_a, **_kw: _RecordingLLM(
+                _standard_responses(query), fail_on="_RawSufficiencyPayload"
+            ),
+        )
+
+        async def _seed_and_add_pending_write() -> int:
+            await initialize_checkpointer(settings_cp)
+            try:
+                with pytest.raises(Retry):
+                    await retrieval_job({"job_try": 1, "job_id": "pw-1"}, exec_id, inv_id, query, 5)
+                _expire_and_clear_retry(pg_factory, exec_id)
+                with pg_factory() as db:
+                    claim_pw = ExecutionService(db).claim_execution(
+                        exec_id,
+                        owner_token="worker-pw-writer",
+                        lease_ttl_seconds=60.0,
+                    )
+                    assert claim_pw is not None
+                    identity = build_workflow_identity(
+                        investigation_id=inv_id,
+                        execution_id=exec_id,
+                        ownership=claim_pw,
+                    )
+                    saver = get_checkpoint_manager().create_execution_saver(identity=identity)
+                    cfg: dict[str, Any] = {
+                        "configurable": {
+                            "thread_id": thread_id,
+                            "checkpoint_ns": "",
+                        }
+                    }
+                    latest = await saver.aget_tuple(cfg)  # type: ignore[arg-type]
+                    assert latest is not None
+                    # Persist an explicit pending write (simulating crash mid-superstep write flush)
+                    await saver.aput_writes(
+                        latest.config,
+                        [("__error__", "Simulated mid-superstep node crash")],
+                        task_id="evaluate_sufficiency_interrupted_task",
+                    )
+                    inspected = await saver.aget_tuple(cfg)  # type: ignore[arg-type]
+                    assert inspected is not None
+                    return len(inspected.pending_writes or ())
+            finally:
+                await close_checkpointer()
+
+        try:
+            pending_count = asyncio.run(_seed_and_add_pending_write())
+            assert pending_count >= 1
+            _expire_and_clear_retry(pg_factory, exec_id)
+
+            llm_resume = _RecordingLLM(_standard_responses(query))
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: llm_resume,
+            )
+
+            async def _resume() -> None:
+                await initialize_checkpointer(settings_cp)
+                try:
+                    await retrieval_job({"job_try": 2, "job_id": "pw-2"}, exec_id, inv_id, query, 5)
+                finally:
+                    await close_checkpointer()
+
+            asyncio.run(_resume())
+            assert llm_resume.calls == ["_RawSufficiencyPayload", "_RawSynthesisPayload"]
+            with pg_factory() as db:
+                done = ExecutionService(db).get_execution(exec_id)
+                assert done is not None and done.status == ExecutionStatus.COMPLETED
+                assert (
+                    done.metadata.get("recovery_decision")
+                    == CheckpointRecoveryDecision.RESUME_INCOMPLETE.value
+                )
+        finally:
+            self._delete_thread_rows(pg_url, thread_id)
+
+    def test_reconcile_completed_verifies_outcomes_and_detects_missing_artifacts(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings_cp = self._configure_worker(pg_url, pg_factory, monkeypatch)
+        threads: list[str] = []
+
+        def _crash_on_finalize(session, execution_id, investigation_id, final_status, **kwargs):
+            raise _SimulatedCrashError("Crash after artifacts/checkpoint, before finalization")
+
+        try:
+            # --- Case A: INSUFFICIENT_EVIDENCE crash after completion -> RECONCILE_COMPLETED ---
+            with pg_factory() as db:
+                inv_ins, exec_ins = _seed(db, exec_status=ExecutionStatus.PENDING)
+                inv_ins_id, exec_ins_id = inv_ins.id, exec_ins.id
+            threads.append(derive_thread_id(exec_ins_id, investigation_id=inv_ins_id))
+            q_ins = "insufficient reconcile query"
+            p_ins = _paper("Partial Paper", "ins-rec-1")
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.RetrievalService",
+                lambda *_a, **_kw: RetrievalService(
+                    providers=[_FakeRetrievalProvider({q_ins: [p_ins]})]
+                ),
+            )
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: _RecordingLLM(
+                    {
+                        "_RawPlanPayload": _plan_payload(q_ins),
+                        "_RawSufficiencyPayload": _suff_payload("insufficient_and_exhausted"),
+                    }
+                ),
+            )
+            from app.workers import retrieval_job as rj_mod
+
+            orig_finalize = rj_mod._finalize_execution
+            monkeypatch.setattr(rj_mod, "_finalize_execution", _crash_on_finalize)
+
+            async def _run_job(
+                jid: str, eid: uuid.UUID, iid: uuid.UUID, q: str, expect_crash: bool
+            ):
+                await initialize_checkpointer(settings_cp)
+                try:
+                    if expect_crash:
+                        with pytest.raises(Retry):
+                            await retrieval_job({"job_try": 1, "job_id": jid}, eid, iid, q, 5)
+                    else:
+                        await retrieval_job({"job_try": 1, "job_id": jid}, eid, iid, q, 5)
+                finally:
+                    await close_checkpointer()
+
+            asyncio.run(_run_job("ins-1", exec_ins_id, inv_ins_id, q_ins, True))
+            _expire_and_clear_retry(pg_factory, exec_ins_id)
+
+            monkeypatch.setattr(rj_mod, "_finalize_execution", orig_finalize)
+            llm_zero = _RecordingLLM({})
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create", lambda *_a, **_kw: llm_zero
+            )
+            asyncio.run(_run_job("ins-2", exec_ins_id, inv_ins_id, q_ins, False))
+            assert llm_zero.calls == []
+            with pg_factory() as db:
+                res = ExecutionService(db).get_execution(exec_ins_id)
+                assert res is not None and res.status == ExecutionStatus.COMPLETED
+                assert (
+                    res.metadata.get("recovery_decision")
+                    == CheckpointRecoveryDecision.RECONCILE_COMPLETED.value
+                )
+                assert res.metadata.get("terminal_outcome") == "insufficient_evidence"
+
+            # --- Case B: VALIDATION_FAILED crash after completion -> RECONCILE_COMPLETED preserves FAILED ---
+            with pg_factory() as db:
+                inv_val, exec_val = _seed(db, exec_status=ExecutionStatus.PENDING)
+                inv_val_id, exec_val_id = inv_val.id, exec_val.id
+            threads.append(derive_thread_id(exec_val_id, investigation_id=inv_val_id))
+            q_val = "validation failed reconcile query"
+            p_val = _paper("Hallucinated Cit Target", "val-rec-1")
+            unknown_pid = str(uuid.uuid4())
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.RetrievalService",
+                lambda *_a, **_kw: RetrievalService(
+                    providers=[_FakeRetrievalProvider({q_val: [p_val]})]
+                ),
+            )
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: _RecordingLLM(
+                    {
+                        "_RawPlanPayload": _plan_payload(q_val),
+                        "_RawSufficiencyPayload": _suff_payload("sufficient"),
+                        "_RawSynthesisPayload": _synthesis_payload_for_first_paper([unknown_pid]),
+                    }
+                ),
+            )
+            monkeypatch.setattr(rj_mod, "_finalize_execution", _crash_on_finalize)
+            asyncio.run(_run_job("val-1", exec_val_id, inv_val_id, q_val, True))
+            _expire_and_clear_retry(pg_factory, exec_val_id)
+
+            monkeypatch.setattr(rj_mod, "_finalize_execution", orig_finalize)
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create", lambda *_a, **_kw: llm_zero
+            )
+            asyncio.run(_run_job("val-2", exec_val_id, inv_val_id, q_val, False))
+            assert llm_zero.calls == []
+            with pg_factory() as db:
+                res_val = ExecutionService(db).get_execution(exec_val_id)
+                assert res_val is not None and res_val.status == ExecutionStatus.FAILED
+                assert res_val.failure_reason == "citation_validation_failed"
+                assert (
+                    res_val.metadata.get("recovery_decision")
+                    == CheckpointRecoveryDecision.RECONCILE_COMPLETED.value
+                )
+                reports = [
+                    a
+                    for a in ArtifactService(db).list_artifacts(inv_val_id)
+                    if a.artifact_type == ArtifactType.FINAL_REPORT
+                ]
+                assert reports == []
+
+            # --- Case C: Deleted FINAL_REPORT detected on SUCCEEDED RECONCILE_COMPLETED ---
+            with pg_factory() as db:
+                inv_miss, exec_miss = _seed(db, exec_status=ExecutionStatus.PENDING)
+                inv_miss_id, exec_miss_id = inv_miss.id, exec_miss.id
+            threads.append(derive_thread_id(exec_miss_id, investigation_id=inv_miss_id))
+            q_miss = "missing artifact detection query"
+            p_miss = _paper("Valid Paper Missing Report", "miss-art-1")
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.RetrievalService",
+                lambda *_a, **_kw: RetrievalService(
+                    providers=[_FakeRetrievalProvider({q_miss: [p_miss]})]
+                ),
+            )
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: _RecordingLLM(_standard_responses(q_miss)),
+            )
+            monkeypatch.setattr(rj_mod, "_finalize_execution", _crash_on_finalize)
+            asyncio.run(_run_job("miss-1", exec_miss_id, inv_miss_id, q_miss, True))
+            _expire_and_clear_retry(pg_factory, exec_miss_id)
+
+            # Delete FINAL_REPORT artifact row from DB before reconciliation
+            with pg_factory() as db:
+                db.execute(
+                    text(
+                        "DELETE FROM artifacts "
+                        "WHERE execution_id = :eid AND artifact_type = 'FINAL_REPORT'"
+                    ),
+                    {"eid": exec_miss_id},
+                )
+                db.commit()
+
+            monkeypatch.setattr(rj_mod, "_finalize_execution", orig_finalize)
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create", lambda *_a, **_kw: llm_zero
+            )
+            asyncio.run(_run_job("miss-2", exec_miss_id, inv_miss_id, q_miss, False))
+            assert llm_zero.calls == []
+            with pg_factory() as db:
+                res_miss = ExecutionService(db).get_execution(exec_miss_id)
+                assert res_miss is not None
+                assert res_miss.status == ExecutionStatus.FAILED
+                assert res_miss.failure_reason == CheckpointFailureReason.MALFORMED.value
+        finally:
+            for tid in threads:
+                self._delete_thread_rows(pg_url, tid)
+
+    def test_resumed_worker_losing_ownership_mid_resume_is_fenced_out(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        settings_cp = self._configure_worker(pg_url, pg_factory, monkeypatch)
+        with pg_factory() as db:
+            inv, execution = _seed(db, exec_status=ExecutionStatus.PENDING)
+            inv_id, exec_id = inv.id, execution.id
+        thread_id = derive_thread_id(exec_id, investigation_id=inv_id)
+        query = "mid resume reclaim query"
+        p = _paper("Mid Resume Reclaim Paper", "mrr-1")
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.RetrievalService",
+            lambda *_a, **_kw: RetrievalService(providers=[_FakeRetrievalProvider({query: [p]})]),
+        )
+
+        # Worker 1 finishes plan & discovery, then crashes at sufficiency.
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create",
+            lambda *_a, **_kw: _RecordingLLM(
+                _standard_responses(query), fail_on="_RawSufficiencyPayload"
+            ),
+        )
+
+        async def _worker1() -> None:
+            await initialize_checkpointer(settings_cp)
+            try:
+                with pytest.raises(Retry):
+                    await retrieval_job(
+                        {"job_try": 1, "job_id": "mrr-1"}, exec_id, inv_id, query, 5
+                    )
+            finally:
+                await close_checkpointer()
+
+        try:
+            asyncio.run(_worker1())
+            _expire_and_clear_retry(pg_factory, exec_id)
+
+            # Worker 2 resumes, then during _RawSynthesisPayload lease is stolen by Worker 3.
+            async def _steal_during_synthesis(_prompt: str) -> None:
+                await asyncio.to_thread(_expire_and_clear_retry, pg_factory, exec_id)
+
+                def _recover_and_claim3() -> None:
+                    async def _do_recover() -> None:
+                        with pg_factory() as db:
+                            rec = await ExecutionRecoveryService(db).recover_stale_executions(
+                                now=datetime.now(UTC) + timedelta(minutes=5),
+                                enqueue_fn=None,
+                            )
+                            assert rec.requeued >= 1
+                            claim3 = ExecutionService(db).claim_execution(
+                                exec_id,
+                                owner_token="worker-3-thief",
+                                lease_ttl_seconds=120.0,
+                            )
+                            assert claim3 is not None and claim3.owner_token == "worker-3-thief"
+
+                    asyncio.run(_do_recover())
+
+                await asyncio.to_thread(_recover_and_claim3)
+
+            monkeypatch.setattr(
+                "app.workers.retrieval_job.ProviderFactory.create",
+                lambda *_a, **_kw: _RecordingLLM(
+                    _standard_responses(query),
+                    on_model_hook={"_RawSynthesisPayload": _steal_during_synthesis},
+                ),
+            )
+
+            async def _worker2() -> None:
+                await initialize_checkpointer(settings_cp)
+                try:
+                    await retrieval_job(
+                        {"job_try": 2, "job_id": "mrr-2"}, exec_id, inv_id, query, 5
+                    )
+                finally:
+                    await close_checkpointer()
+
+            asyncio.run(_worker2())
+
+            # Execution stays RUNNING under worker-3-thief; worker 2 did NOT finalize or write FINAL_REPORT.
+            with pg_factory() as db:
+                row = ExecutionService(db).get_execution(exec_id)
+                assert row is not None
+                assert row.status == ExecutionStatus.RUNNING
+                assert row.owner_token == "worker-3-thief"
+                reports = [
+                    a
+                    for a in ArtifactService(db).list_artifacts(inv_id)
+                    if a.artifact_type == ArtifactType.FINAL_REPORT
+                ]
+                assert reports == []
+        finally:
+            self._delete_thread_rows(pg_url, thread_id)

@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+import ormsgpack
+import psycopg
+import psycopg_pool
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.contracts import (
     CitationVerificationOutput,
     EvidenceSufficiencyOutput,
+    EvidenceSufficiencyStatus,
     ResearchPlanOutput,
     ResearchSynthesisOutput,
     WorkflowEvidenceRef,
 )
+from app.modules.artifact.domain.models import Artifact, ArtifactStatus, ArtifactType
 from app.modules.execution.exceptions import (
     ExecutionCancelledError,
     StaleOwnershipError,
@@ -39,6 +47,63 @@ VALID_WORKFLOW_NODE_NAMES: frozenset[str] = frozenset(
         "validate_citations",
         "persist_artifacts",
     }
+)
+
+REQUIRED_WORKFLOW_STATE_KEYS: frozenset[str] = frozenset(
+    {
+        "execution_id",
+        "investigation_id",
+        "ownership_version",
+        "owner_token",
+        "attempt_number",
+        "research_question",
+        "paper_limit",
+        "max_total_papers",
+        "max_refinements",
+        "refinement_iteration",
+        "plan",
+        "pending_queries",
+        "executed_queries",
+        "evidence_refs",
+        "paper_ids",
+        "validation_summary",
+        "validated_papers",
+        "sufficiency",
+        "refinement_history",
+        "synthesis_evidence_ids",
+        "synthesis",
+        "citation_verification",
+        "persisted_artifact_ids",
+        "token_usage",
+        "node_latencies_ms",
+        "retrieval_metrics",
+        "terminal_outcome",
+        "failure_reason",
+        "error_message",
+    }
+)
+
+_TRANSIENT_STORE_ERRORS: tuple[type[BaseException], ...] = (
+    PermissionError,
+    StaleOwnershipError,
+    ExecutionCancelledError,
+    psycopg.Error,
+    psycopg_pool.PoolTimeout,
+    psycopg_pool.PoolClosed,
+    TimeoutError,
+    OSError,
+    ConnectionError,
+)
+
+_DESERIALIZATION_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    LookupError,
+    UnicodeDecodeError,
+    json.JSONDecodeError,
+    ormsgpack.MsgpackDecodeError,
 )
 
 
@@ -192,6 +257,12 @@ def _validate_checkpoint_identity_and_version(
         )
 
 
+def _require_strict_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got {type(value).__name__}")
+    return value
+
+
 def _validate_checkpoint_state(
     channel_values: Mapping[str, Any],
     identity: WorkflowIdentity,
@@ -202,54 +273,290 @@ def _validate_checkpoint_state(
         WorkflowTokenUsage,
     )
 
+    missing_keys = REQUIRED_WORKFLOW_STATE_KEYS - set(channel_values.keys())
+    if missing_keys:
+        raise _raise_recovery_error(
+            CheckpointFailureReason.MALFORMED,
+            f"Checkpoint workflow state is missing required fields: {sorted(missing_keys)}",
+            identity=identity,
+            checkpoint_id=checkpoint_id,
+        )
+
     try:
-        WorkflowStateSnapshot(
+        snapshot = WorkflowStateSnapshot(
             execution_id=(
                 uuid.UUID(str(channel_values["execution_id"]))
-                if channel_values.get("execution_id")
+                if channel_values["execution_id"] is not None
                 else None
             ),
             investigation_id=uuid.UUID(str(channel_values["investigation_id"])),
-            ownership_version=int(channel_values.get("ownership_version", 0)),
-            owner_token=channel_values.get("owner_token"),
-            attempt_number=int(channel_values.get("attempt_number", 1)),
-            research_question=channel_values.get("research_question"),
-            paper_limit=channel_values.get("paper_limit", 10),
-            max_total_papers=channel_values.get("max_total_papers", 30),
-            max_refinements=channel_values.get("max_refinements", 2),
-            refinement_iteration=channel_values.get("refinement_iteration", 0),
+            ownership_version=_require_strict_int(
+                channel_values["ownership_version"], "ownership_version"
+            ),
+            owner_token=channel_values["owner_token"],
+            attempt_number=_require_strict_int(channel_values["attempt_number"], "attempt_number"),
+            research_question=channel_values["research_question"],
+            paper_limit=_require_strict_int(channel_values["paper_limit"], "paper_limit"),
+            max_total_papers=_require_strict_int(
+                channel_values["max_total_papers"], "max_total_papers"
+            ),
+            max_refinements=_require_strict_int(
+                channel_values["max_refinements"], "max_refinements"
+            ),
+            refinement_iteration=_require_strict_int(
+                channel_values["refinement_iteration"], "refinement_iteration"
+            ),
         )
-        WorkflowTokenUsage.model_validate(channel_values.get("token_usage") or {})
+        if snapshot.refinement_iteration > snapshot.max_refinements:
+            raise ValueError("refinement_iteration exceeds max_refinements")
+
+        if not isinstance(channel_values["token_usage"], Mapping):
+            raise ValueError("token_usage must be a mapping")
+        WorkflowTokenUsage.model_validate(channel_values["token_usage"])
 
         for key in ("executed_queries", "pending_queries", "paper_ids", "synthesis_evidence_ids"):
-            raw_list = channel_values.get(key)
-            if raw_list is not None and (
-                not isinstance(raw_list, list) or not all(isinstance(v, str) for v in raw_list)
-            ):
+            raw_list = channel_values[key]
+            if not isinstance(raw_list, list) or not all(isinstance(v, str) for v in raw_list):
                 raise ValueError(f"{key} must be a list of strings")
+        for pid in channel_values["paper_ids"]:
+            uuid.UUID(pid)
+        for sid in channel_values["synthesis_evidence_ids"]:
+            uuid.UUID(sid)
 
-        refs = channel_values.get("evidence_refs")
-        if refs is not None:
-            if not isinstance(refs, list):
-                raise ValueError("evidence_refs must be a list")
-            for item in refs:
-                WorkflowEvidenceRef.model_validate(item)
+        refs_raw = channel_values["evidence_refs"]
+        if not isinstance(refs_raw, list):
+            raise ValueError("evidence_refs must be a list")
+        refs = [WorkflowEvidenceRef.model_validate(item) for item in refs_raw]
 
-        if channel_values.get("plan") is not None:
+        for mapping_key in ("node_latencies_ms", "retrieval_metrics", "persisted_artifact_ids"):
+            if not isinstance(channel_values[mapping_key], Mapping):
+                raise ValueError(f"{mapping_key} must be a mapping")
+        for node_name, latency in channel_values["node_latencies_ms"].items():
+            if (
+                not isinstance(node_name, str)
+                or isinstance(latency, bool)
+                or not isinstance(latency, int)
+            ):
+                raise ValueError("node_latencies_ms must map node names to integers")
+        for art_key, art_id in channel_values["persisted_artifact_ids"].items():
+            if not isinstance(art_key, str) or not isinstance(art_id, str):
+                raise ValueError("persisted_artifact_ids must map strings to UUID strings")
+            uuid.UUID(art_id)
+
+        for list_dict_key in ("refinement_history", "validated_papers"):
+            val_list = channel_values[list_dict_key]
+            if not isinstance(val_list, list) or not all(
+                isinstance(item, Mapping) for item in val_list
+            ):
+                raise ValueError(f"{list_dict_key} must be a list of mappings")
+
+        if channel_values["validation_summary"] is not None and not isinstance(
+            channel_values["validation_summary"], Mapping
+        ):
+            raise ValueError("validation_summary must be a mapping or None")
+
+        for opt_str_key in ("failure_reason", "error_message"):
+            if channel_values[opt_str_key] is not None and not isinstance(
+                channel_values[opt_str_key], str
+            ):
+                raise ValueError(f"{opt_str_key} must be a string or None")
+
+        plan = (
             ResearchPlanOutput.model_validate(channel_values["plan"])
-        if channel_values.get("sufficiency") is not None:
+            if channel_values["plan"] is not None
+            else None
+        )
+        suff = (
             EvidenceSufficiencyOutput.model_validate(channel_values["sufficiency"])
-        if channel_values.get("synthesis") is not None:
+            if channel_values["sufficiency"] is not None
+            else None
+        )
+        synth = (
             ResearchSynthesisOutput.model_validate(channel_values["synthesis"])
-        if channel_values.get("citation_verification") is not None:
+            if channel_values["synthesis"] is not None
+            else None
+        )
+        cit = (
             CitationVerificationOutput.model_validate(channel_values["citation_verification"])
+            if channel_values["citation_verification"] is not None
+            else None
+        )
+
+        # Semantic state consistency checks regardless of execution step
+        terminal_raw = channel_values["terminal_outcome"]
+        if terminal_raw is not None:
+            from app.modules.research.workflow.state import WorkflowTerminalOutcome
+
+            valid_outcomes = {o.value for o in WorkflowTerminalOutcome}
+            if not isinstance(terminal_raw, str) or terminal_raw not in valid_outcomes:
+                raise ValueError("terminal_outcome must be a valid WorkflowTerminalOutcome")
+            if terminal_raw == WorkflowTerminalOutcome.SUCCEEDED.value:
+                if synth is None or cit is None:
+                    raise ValueError(
+                        "succeeded outcome requires synthesis and citation_verification"
+                    )
+                if cit.unsupported_count > 0:
+                    raise ValueError("succeeded outcome contradicts unsupported citations")
+                if not channel_values["synthesis_evidence_ids"] or not any(
+                    r.validation_status != "invalid" for r in refs
+                ):
+                    raise ValueError("succeeded outcome requires usable synthesis evidence")
+            elif terminal_raw == WorkflowTerminalOutcome.VALIDATION_FAILED.value:
+                if synth is None or cit is None or cit.unsupported_count == 0:
+                    raise ValueError(
+                        "validation_failed outcome requires failed citation_verification"
+                    )
+        _validate_parsed_objects(plan=plan, suff=suff)
     except (ValidationError, ValueError, TypeError, KeyError) as exc:
         raise _raise_recovery_error(
             CheckpointFailureReason.MALFORMED,
-            f"Checkpoint workflow state failed schema validation: {type(exc).__name__}",
+            f"Checkpoint workflow state failed schema validation: {type(exc).__name__}: {exc}",
             identity=identity,
             checkpoint_id=checkpoint_id,
         ) from exc
+
+
+def _validate_parsed_objects(
+    *,
+    plan: ResearchPlanOutput | None,
+    suff: EvidenceSufficiencyOutput | None,
+) -> None:
+    if suff is not None and suff.sufficiency_status == EvidenceSufficiencyStatus.SUFFICIENT:
+        if suff.usable_paper_count <= 0:
+            raise ValueError("SUFFICIENT status requires usable_paper_count > 0")
+    if plan is not None and not plan.sub_queries:
+        raise ValueError("ResearchPlanOutput requires at least one sub-query")
+
+
+def _validate_next_node_preconditions(
+    next_nodes: tuple[str, ...],
+    channel_values: Mapping[str, Any],
+    identity: WorkflowIdentity,
+    checkpoint_id: str,
+) -> None:
+    """Reject checkpoints whose scheduled ``next_nodes`` lack required upstream state."""
+    try:
+        refs = [WorkflowEvidenceRef.model_validate(r) for r in channel_values["evidence_refs"]]
+        for node in next_nodes:
+            if node == "discover_literature" and channel_values["plan"] is None:
+                raise ValueError("discover_literature requires plan")
+            if node == "evaluate_sufficiency" and (
+                channel_values["plan"] is None or not channel_values["executed_queries"]
+            ):
+                raise ValueError("evaluate_sufficiency requires plan and executed_queries")
+            if node == "refine_queries" and (
+                channel_values["plan"] is None or channel_values["sufficiency"] is None
+            ):
+                raise ValueError("refine_queries requires plan and sufficiency")
+            if node == "synthesize_research":
+                suff_raw = channel_values["sufficiency"]
+                if suff_raw is None or channel_values["plan"] is None:
+                    raise ValueError("synthesize_research requires plan and sufficiency")
+                suff = EvidenceSufficiencyOutput.model_validate(suff_raw)
+                if (
+                    suff.sufficiency_status != EvidenceSufficiencyStatus.SUFFICIENT
+                    or not channel_values["paper_ids"]
+                    or not any(r.validation_status != "invalid" for r in refs)
+                ):
+                    raise ValueError("synthesize_research requires sufficient usable evidence")
+            if node == "validate_citations" and (
+                channel_values["synthesis"] is None or not channel_values["synthesis_evidence_ids"]
+            ):
+                raise ValueError("validate_citations requires synthesis and synthesis_evidence_ids")
+            if node == "persist_artifacts" and channel_values["plan"] is None:
+                raise ValueError("persist_artifacts requires plan")
+    except (ValidationError, ValueError, TypeError, KeyError) as exc:
+        raise _raise_recovery_error(
+            CheckpointFailureReason.MALFORMED,
+            f"Checkpoint scheduled node preconditions failed: {exc}",
+            identity=identity,
+            checkpoint_id=checkpoint_id,
+        ) from exc
+
+
+def verify_completed_checkpoint_artifacts(
+    db: Session,
+    *,
+    identity: WorkflowIdentity,
+    completed_state: Mapping[str, Any],
+    checkpoint_id: str | None = None,
+) -> None:
+    """Cross-verify persisted DB artifacts before reconciling a completed checkpoint."""
+    if identity.execution_id is None:
+        return
+
+    from app.modules.research.workflow.state import WorkflowTerminalOutcome
+
+    outcome_raw = completed_state.get("terminal_outcome")
+    persisted_ids_raw = completed_state.get("persisted_artifact_ids") or {}
+
+    rows = list(
+        db.scalars(
+            select(Artifact).where(
+                Artifact.investigation_id == identity.investigation_id,
+                Artifact.execution_id == identity.execution_id,
+            )
+        ).all()
+    )
+    by_id = {str(a.id): a for a in rows}
+
+    # Every artifact ID advertised in completed checkpoint state must exist for this execution.
+    for key, art_id in persisted_ids_raw.items():
+        if art_id not in by_id:
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                f"Completed checkpoint references missing DB artifact {key}={art_id}",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
+
+    by_kind = {(a.artifact_type, a.subtype): a for a in rows}
+    final_report = by_kind.get((ArtifactType.FINAL_REPORT, "agentic_synthesis"))
+    cit_art = by_kind.get((ArtifactType.VALIDATED_COLLECTION, "citation_verification"))
+
+    if outcome_raw == WorkflowTerminalOutcome.SUCCEEDED.value:
+        if (
+            final_report is None
+            or final_report.status != ArtifactStatus.READY
+            or str(final_report.id) != persisted_ids_raw.get("final_report")
+            or cit_art is None
+            or cit_art.status != ArtifactStatus.READY
+        ):
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                "Completed SUCCEEDED checkpoint is missing READY final report or "
+                "citation verification artifact",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
+    elif outcome_raw == WorkflowTerminalOutcome.INSUFFICIENT_EVIDENCE.value:
+        if (
+            final_report is None
+            or final_report.status != ArtifactStatus.READY
+            or str(final_report.id) != persisted_ids_raw.get("final_report")
+        ):
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                "Completed INSUFFICIENT_EVIDENCE checkpoint is missing READY report artifact",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
+    elif outcome_raw == WorkflowTerminalOutcome.VALIDATION_FAILED.value:
+        if cit_art is None or cit_art.status != ArtifactStatus.FAILED:
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                "Completed VALIDATION_FAILED checkpoint is missing FAILED "
+                "citation verification artifact",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
+        if final_report is not None and final_report.status == ArtifactStatus.READY:
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                "Completed VALIDATION_FAILED checkpoint unexpectedly has a READY final report",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
 
 
 async def inspect_checkpoint_for_recovery(
@@ -262,12 +569,12 @@ async def inspect_checkpoint_for_recovery(
     """Inspect latest checkpoint for *identity* and enforce strict compatibility before resume."""
     try:
         tup = await checkpointer.aget_tuple(config)
-    except (PermissionError, StaleOwnershipError, ExecutionCancelledError):
+    except _TRANSIENT_STORE_ERRORS:
         raise
-    except Exception as exc:
+    except _DESERIALIZATION_ERRORS as exc:
         raise _raise_recovery_error(
             CheckpointFailureReason.MALFORMED,
-            f"Failed to load persisted checkpoint: {type(exc).__name__}",
+            f"Failed to decode persisted checkpoint: {type(exc).__name__}",
             identity=identity,
         ) from exc
 
@@ -288,12 +595,12 @@ async def inspect_checkpoint_for_recovery(
 
     try:
         snap = await compiled.aget_state(config)
-    except (PermissionError, StaleOwnershipError, ExecutionCancelledError):
+    except _TRANSIENT_STORE_ERRORS:
         raise
-    except Exception as exc:
+    except _DESERIALIZATION_ERRORS as exc:
         raise _raise_recovery_error(
             CheckpointFailureReason.MALFORMED,
-            f"Failed to inspect LangGraph checkpoint state: {type(exc).__name__}",
+            f"Failed to decode LangGraph checkpoint state: {type(exc).__name__}",
             identity=identity,
             checkpoint_id=checkpoint_id,
         ) from exc
@@ -310,6 +617,7 @@ async def inspect_checkpoint_for_recovery(
 
     pending_writes_count = len(tup.pending_writes or ())
     if next_nodes:
+        _validate_next_node_preconditions(next_nodes, channel_values, identity, checkpoint_id)
         return CheckpointInspectionResult(
             decision=CheckpointRecoveryDecision.RESUME_INCOMPLETE,
             checkpoint_id=checkpoint_id,

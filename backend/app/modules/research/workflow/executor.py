@@ -25,6 +25,7 @@ from app.modules.research.checkpointing.identity import (
 from app.modules.research.checkpointing.recovery import (
     CheckpointRecoveryDecision,
     inspect_checkpoint_for_recovery,
+    verify_completed_checkpoint_artifacts,
 )
 from app.modules.research.validation.citation_verifier import CitationVerifier
 from app.modules.research.workflow.graph import build_research_workflow_graph
@@ -208,7 +209,20 @@ class AgenticWorkflowExecutor:
             if self._deps.guard_fn is not None:
                 await asyncio.to_thread(self._deps.guard_fn)
             assert inspection.completed_state is not None
-            final_raw: dict[str, Any] = dict(inspection.completed_state)
+            completed_snapshot = inspection.completed_state
+            if execution_id is not None:
+
+                def _verify_artifacts_sync() -> None:
+                    with self._deps.session_factory() as db:
+                        verify_completed_checkpoint_artifacts(
+                            db,
+                            identity=identity,
+                            completed_state=completed_snapshot,
+                            checkpoint_id=resumed_from_checkpoint_id,
+                        )
+
+                await asyncio.to_thread(_verify_artifacts_sync)
+            final_raw: dict[str, Any] = dict(completed_snapshot)
         elif recovery_decision == CheckpointRecoveryDecision.RESUME_INCOMPLETE:
             import asyncio
 
