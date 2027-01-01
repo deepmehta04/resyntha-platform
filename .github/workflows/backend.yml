@@ -173,6 +173,7 @@ jobs:
           tests/test_research_workflow.py
           tests/test_durable_checkpointing.py
           tests/test_checkpoint_crash_recovery.py
+          tests/test_human_approval.py
           tests/test_metrics.py
           -m "not slow and not live" --tb=short -rs
 

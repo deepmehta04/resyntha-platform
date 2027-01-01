@@ -831,3 +831,63 @@ Application metadata.
   "status": "running"
 }
 ```
+
+---
+
+## Human-in-the-Loop Approvals
+
+All approval endpoints require a valid `Authorization: Bearer <jwt>` token and enforce investigation-scoped ownership (`owner_id`) and cross-investigation IDOR protection.
+
+### GET `/investigations/{investigation_id}/approvals`
+List approval requests for an investigation (newest first).
+
+**Query params**: `status` (`pending` | `approved` | `rejected` | `cancelled`, optional)
+
+**Response `200`** — Array of `ExecutionApprovalResponse` objects including `review_payload`, `status`, `requested_at`, `decided_at`, `decided_by`, `decision_reason`, `decision_note`, `dispatch_status`, and `dispatch_attempts`.
+
+### GET `/investigations/{investigation_id}/approvals/{approval_id}`
+Fetch a single approval request and its sanitized review payload scoped to `investigation_id`.
+
+**Errors**: `401 Unauthorized`, `403 Forbidden`, `404 Not Found` (including cross-investigation IDOR).
+
+### POST `/investigations/{investigation_id}/approvals/{approval_id}/approve`
+Atomically record an approval decision in PostgreSQL, insert a durable outbox dispatch entry, and schedule ARQ resumption (`Command(resume=...)`).
+
+**Request**
+```json
+{
+  "note": "Proceed to synthesis"
+}
+```
+
+**Response `200`**
+```json
+{
+  "approval": { "id": "uuid", "status": "approved", "decided_by": "researcher-1" },
+  "execution_status": "waiting_for_approval",
+  "dispatch_status": "dispatched"
+}
+```
+(`execution_status` remains `waiting_for_approval` until the ARQ resume worker atomically claims the execution into `running`; `dispatch_status` is `"pending_retry"` if Redis enqueue is temporarily unavailable and scheduled for outbox recovery.)
+
+**Errors**: `401`, `403`, `404`, `409 Conflict` (already decided, cancelled, or terminal), `422 Unprocessable Entity`.
+
+### POST `/investigations/{investigation_id}/approvals/{approval_id}/reject`
+Atomically reject a paused execution with a required structured reason and transition execution/investigation to terminal `rejected` without resuming synthesis.
+
+**Request**
+```json
+{
+  "reason": "Missing primary baseline benchmarks",
+  "note": "Re-run with expanded query"
+}
+```
+
+**Response `200`**
+```json
+{
+  "approval": { "id": "uuid", "status": "rejected", "decision_reason": "Missing primary baseline benchmarks" },
+  "execution_status": "rejected",
+  "dispatch_status": "rejected"
+}
+```
