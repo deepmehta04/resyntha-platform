@@ -11,9 +11,11 @@ export interface ExecutionStatusBadgeProps {
 const labelMap: Record<ExecStatus, string> = {
   pending: "Pending",
   running: "Running",
+  waiting_for_approval: "Awaiting Approval",
   completed: "Completed",
   failed: "Failed",
   cancelled: "Cancelled",
+  rejected: "Rejected",
 };
 
 export function ExecutionStatusBadge({
