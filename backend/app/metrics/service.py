@@ -159,6 +159,11 @@ class MetricsService:
             labelnames=("node",),
             buckets=(0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120),
         )
+        self.workflow_checkpoint_resumptions_total = Counter(
+            f"{p}_workflow_checkpoint_resumptions_total",
+            "Total checkpoint recovery evaluations by decision and terminal outcome",
+            labelnames=("decision", "outcome"),
+        )
 
         # ── Cache metrics ──────────────────────────────────────────────
         self.cache_hits_total = Counter(

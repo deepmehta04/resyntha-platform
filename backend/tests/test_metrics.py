@@ -302,19 +302,52 @@ class TestMetricsEndpoint:
 
 
 class TestInvestigationMetricsHook:
-    @pytest.mark.skip(reason="requires PostgreSQL — no DB available in test env")
     def test_create_investigation_increments_counter(self) -> None:
+        import os
+        import uuid
+
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.orm import sessionmaker
+
+        from app.database.dependencies import get_db
+
+        pg_url = os.environ.get("TEST_POSTGRES_URL")
+        if not pg_url:
+            pytest.skip("TEST_POSTGRES_URL not set")
+
         reset_metrics_service()
         from app.main import app
 
-        client = TestClient(app, base_url="http://localhost")
-        # The counter is incremented by the investigation service
-        # when create_investigation is called. Make a request to the endpoint.
-        resp = client.post(
-            "/api/v1/investigations",
-            json={"title": "Test", "topic": "AI", "paper_limit": 10},
-        )
-        if resp.status_code == 201:
+        engine = create_engine(pg_url, pool_pre_ping=True)
+        factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+        def _override_get_db():
+            db = factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_get_db
+        created_id: uuid.UUID | None = None
+        try:
+            client = TestClient(app, base_url="http://localhost")
+            resp = client.post(
+                "/api/v1/investigations/",
+                json={"title": "Test", "topic": "AI", "paper_limit": 10},
+            )
+            assert resp.status_code == status.HTTP_201_CREATED, resp.text
+            created_id = uuid.UUID(resp.json()["id"])
             svc = get_metrics_service()
             rendered = svc.investigation_created_total.render()
             assert "investigation_created_total 1" in rendered
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+            if created_id is not None:
+                with factory() as cleanup_db:
+                    cleanup_db.execute(
+                        text("DELETE FROM investigations WHERE id = :inv_id"),
+                        {"inv_id": created_id},
+                    )
+                    cleanup_db.commit()
+            engine.dispose()
