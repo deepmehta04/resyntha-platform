@@ -26,10 +26,12 @@ class InvestigationStatus(StrEnum):
     VALIDATING = "validating"
     EXTRACTING = "extracting"
     ANALYZING = "analyzing"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
     GENERATING = "generating"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    REJECTED = "rejected"
 
 
 class Investigation(Base):
@@ -54,6 +56,7 @@ class Investigation(Base):
         nullable=False,
     )
     paper_limit: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
+    owner_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -26,10 +26,12 @@ class TimelineStage(StrEnum):
     VALIDATING = "validating"
     EXTRACTING = "extracting"
     ANALYZING = "analyzing"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
     GENERATING = "generating"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    REJECTED = "rejected"
 
 
 class TimelineStatus(StrEnum):

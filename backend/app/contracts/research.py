@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -480,3 +481,66 @@ class ReportGenerationOutput(ContractOutputBase):
     sections: list[ReportSection] = Field(default_factory=list, max_length=50)
     cited_paper_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
     usage: LLMUsage | None = None
+
+
+# ── 11. Human-in-the-Loop Approval Contracts ────────────────────────────────
+
+
+class ApprovalDecisionKind(StrEnum):
+    """Explicit human decision values accepted by the workflow interrupt boundary."""
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class ApprovalPaperSummary(BaseModel):
+    """Compact, sanitized paper metadata shown to a reviewer before synthesis."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    paper_id: uuid.UUID
+    title: str = Field(..., min_length=1, max_length=500)
+    abstract_snippet: str = Field(default="", max_length=1200)
+    year: int | None = None
+    venue: str | None = Field(default=None, max_length=255)
+    source: str = Field(default="unknown", min_length=1, max_length=64)
+    score: float = Field(default=0.0, ge=0.0)
+    validation_status: str | None = Field(default=None, max_length=32)
+    doi: str | None = Field(default=None, max_length=255)
+    url: str | None = Field(default=None, max_length=1000)
+
+
+class ApprovalReviewPayload(BaseModel):
+    """Sanitized human-review context persisted at the LangGraph interrupt boundary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    execution_id: uuid.UUID | None = None
+    investigation_id: uuid.UUID
+    requested_stage: str = Field(default="synthesize_research", min_length=1, max_length=64)
+    research_question: str = Field(..., min_length=3, max_length=2000)
+    plan_objective: str | None = Field(default=None, max_length=2000)
+    key_questions: list[str] = Field(default_factory=list, max_length=10)
+    sub_queries: list[str] = Field(default_factory=list, max_length=10)
+    executed_queries: list[str] = Field(default_factory=list, max_length=30)
+    paper_count: int = Field(default=0, ge=0)
+    usable_paper_count: int = Field(default=0, ge=0)
+    papers: list[ApprovalPaperSummary] = Field(default_factory=list, max_length=100)
+    validation_summary: dict[str, Any] | None = None
+    sufficiency: EvidenceSufficiencyOutput | None = None
+    refinement_history: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+    requested_at: str = Field(..., min_length=1, max_length=64)
+
+
+class ApprovalResumeDecision(BaseModel):
+    """Strictly validated resume decision injected via ``Command(resume=...)``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: uuid.UUID
+    decision: ApprovalDecisionKind
+    decided_by: str = Field(..., min_length=1, max_length=255)
+    decided_at: str = Field(..., min_length=1, max_length=64)
+    reason: str | None = Field(default=None, max_length=1000)
+    note: str | None = Field(default=None, max_length=2000)
