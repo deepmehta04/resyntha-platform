@@ -509,16 +509,18 @@ class TestHumanInTheLoopApprovalPG:
         barrier = threading.Barrier(2)
 
         def _do_approve() -> int:
+            local_client = TestClient(app, base_url="http://localhost")
             barrier.wait(timeout=5)
-            return client.post(
+            return local_client.post(
                 f"/api/v1/investigations/{inv_a_id}/approvals/{app_a_id}/approve",
                 json={"note": "race approve"},
                 headers=alice_hdr,
             ).status_code
 
         def _do_reject() -> int:
+            local_client = TestClient(app, base_url="http://localhost")
             barrier.wait(timeout=5)
-            return client.post(
+            return local_client.post(
                 f"/api/v1/investigations/{inv_a_id}/approvals/{app_a_id}/reject",
                 json={"reason": "race reject"},
                 headers=alice_hdr,

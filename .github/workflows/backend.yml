@@ -118,6 +118,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -175,7 +176,7 @@ jobs:
           tests/test_checkpoint_crash_recovery.py
           tests/test_human_approval.py
           tests/test_metrics.py
-          -m "not slow and not live" --tb=short -rs
+          -m "not slow and not live" -v --tb=short -rs
 
   required-backend:
     needs: [changes, test, postgres-integration]
