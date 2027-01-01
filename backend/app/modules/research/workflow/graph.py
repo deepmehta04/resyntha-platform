@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from app.modules.research.workflow.nodes import AgenticWorkflowDependencies, build_nodes
 from app.modules.research.workflow.routing import (
+    route_after_approval,
     route_after_refinement,
     route_after_sufficiency,
 )
@@ -36,8 +37,17 @@ def build_research_workflow_graph(
         route_after_sufficiency,
         {
             "refine_queries": "refine_queries",
+            "request_approval": "request_approval",
             "synthesize_research": "synthesize_research",
             "persist_artifacts": "persist_artifacts",
+        },
+    )
+    graph.add_conditional_edges(
+        "request_approval",
+        route_after_approval,
+        {
+            "synthesize_research": "synthesize_research",
+            "end": END,
         },
     )
     graph.add_conditional_edges(

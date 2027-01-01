@@ -18,6 +18,7 @@ class InvestigationResponse(BaseModel):
     topic: str
     status: InvestigationStatus
     paper_limit: int
+    owner_id: str | None = None
     created_at: datetime
     updated_at: datetime
     metadata: dict | None = Field(

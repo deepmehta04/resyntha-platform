@@ -164,6 +164,30 @@ class MetricsService:
             "Total checkpoint recovery evaluations by decision and terminal outcome",
             labelnames=("decision", "outcome"),
         )
+        self.approval_requests_total = Counter(
+            f"{p}_approval_requests_total",
+            "Total durable human-in-the-loop approval requests created",
+            labelnames=("stage",),
+        )
+        self.approval_decisions_total = Counter(
+            f"{p}_approval_decisions_total",
+            "Total human approval decisions recorded",
+            labelnames=("decision",),
+        )
+        self.approval_dispatch_total = Counter(
+            f"{p}_approval_dispatch_total",
+            "Total approval outbox resume dispatches by outcome",
+            labelnames=("outcome",),
+        )
+        self.approval_dispatch_retries_total = Counter(
+            f"{p}_approval_dispatch_retries_total",
+            "Total approval outbox dispatch retry schedules",
+        )
+        self.approval_resume_total = Counter(
+            f"{p}_approval_resume_total",
+            "Total resumed execution claims/completions after human approval",
+            labelnames=("outcome",),
+        )
 
         # ── Cache metrics ──────────────────────────────────────────────
         self.cache_hits_total = Counter(

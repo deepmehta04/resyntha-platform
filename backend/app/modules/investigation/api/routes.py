@@ -20,6 +20,7 @@ from app.modules.investigation.timeline.schemas import (
     TimelineEventResponse,
 )
 from app.observability.logger import get_logger
+from app.security.auth import AuthenticatedActor, get_optional_authenticated_actor
 
 router = APIRouter(prefix="/investigations", tags=["investigations"])
 logger = get_logger(__name__)
@@ -37,10 +38,11 @@ def _get_service(db: Session = Depends(get_db)) -> InvestigationService:
 def create_investigation(
     body: CreateInvestigationRequest,
     service: InvestigationService = Depends(_get_service),
+    actor: AuthenticatedActor | None = Depends(get_optional_authenticated_actor),
 ) -> InvestigationResponse:
     """Create a new investigation."""
     logger.info("investigation_created", title=body.title)
-    return service.create_investigation(body)
+    return service.create_investigation(body, owner_id=actor.user_id if actor else None)
 
 
 @router.get("/", response_model=list[InvestigationResponse])

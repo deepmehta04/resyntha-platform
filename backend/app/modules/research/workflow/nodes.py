@@ -11,12 +11,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from langgraph.types import interrupt
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.contracts import (
+    ApprovalDecisionKind,
+    ApprovalPaperSummary,
+    ApprovalResumeDecision,
+    ApprovalReviewPayload,
     CitationVerificationOutput,
     EvidenceSufficiencyInput,
+    EvidenceSufficiencyOutput,
     EvidenceSufficiencyStatus,
     ExecutionContextContract,
     QueryGenerationInput,
@@ -483,6 +489,99 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
             "node_latencies_ms": _record_node_latency(state, "refine_queries", start),
         }
 
+    async def request_approval(state: AgenticResearchState) -> dict[str, Any]:
+        await _acheck_guard(deps, state)
+        start = time.monotonic()
+        ctx = _context_from_state(state, deps.ownership)
+
+        plan_raw = state.get("plan")
+        plan = ResearchPlanOutput.model_validate(plan_raw) if plan_raw else None
+        suff_raw = state.get("sufficiency")
+        suff = EvidenceSufficiencyOutput.model_validate(suff_raw) if suff_raw else None
+        refs = [WorkflowEvidenceRef.model_validate(r) for r in state["evidence_refs"]]
+        usable_count = sum(1 for r in refs if r.validation_status != "invalid")
+
+        warnings: list[str] = []
+        invalid_count = len(refs) - usable_count
+        if invalid_count > 0:
+            warnings.append(f"{invalid_count} retrieved paper(s) failed metadata validation.")
+        if suff is not None:
+            if suff.provider_diversity_count <= 1:
+                warnings.append("Evidence comes from a single retrieval provider.")
+            if suff.uncovered_questions:
+                warnings.append(
+                    f"Uncovered plan question(s): {', '.join(suff.uncovered_questions[:3])}"
+                )
+            if suff.missing_aspects:
+                warnings.append(f"Missing aspects noted: {', '.join(suff.missing_aspects[:3])}")
+            if suff.deterministic_override_reason:
+                warnings.append(suff.deterministic_override_reason)
+
+        papers_summary = [
+            ApprovalPaperSummary(
+                paper_id=r.paper_id,
+                title=r.title,
+                abstract_snippet=r.abstract_snippet,
+                year=r.year,
+                venue=r.venue,
+                source=r.source,
+                score=r.score,
+                validation_status=r.validation_status,
+                doi=r.doi,
+                url=r.url,
+            )
+            for r in refs[:100]
+        ]
+
+        review_payload = ApprovalReviewPayload(
+            execution_id=ctx.execution_id,
+            investigation_id=ctx.investigation_id,
+            requested_stage="synthesize_research",
+            research_question=state["research_question"],
+            plan_objective=plan.objective if plan else None,
+            key_questions=plan.key_questions if plan else [],
+            sub_queries=[sq.query for sq in plan.sub_queries] if plan else [],
+            executed_queries=list(state.get("executed_queries") or []),
+            paper_count=len(refs),
+            usable_paper_count=usable_count,
+            papers=papers_summary,
+            validation_summary=state.get("validation_summary"),
+            sufficiency=suff,
+            refinement_history=list(state.get("refinement_history") or []),
+            warnings=warnings,
+            requested_at=datetime.now(UTC).isoformat(),
+        )
+
+        # Idempotent boundary: re-runs from top of node when resumed with Command(resume=...).
+        raw_resume = interrupt(review_payload.model_dump(mode="json"))
+        decision = ApprovalResumeDecision.model_validate(raw_resume)
+
+        if decision.decision != ApprovalDecisionKind.APPROVED:
+            logger.info(
+                "workflow_approval_rejected_in_graph",
+                execution_id=state.get("execution_id"),
+                investigation_id=state["investigation_id"],
+                approval_id=str(decision.approval_id),
+            )
+            return {
+                "approval_decision": decision.model_dump(mode="json"),
+                "terminal_outcome": WorkflowTerminalOutcome.REJECTED.value,
+                "failure_reason": "human_approval_rejected",
+                "error_message": decision.reason or "Rejected during human review",
+                "node_latencies_ms": _record_node_latency(state, "request_approval", start),
+            }
+
+        logger.info(
+            "workflow_approval_granted_in_graph",
+            execution_id=state.get("execution_id"),
+            investigation_id=state["investigation_id"],
+            approval_id=str(decision.approval_id),
+        )
+        return {
+            "approval_decision": decision.model_dump(mode="json"),
+            "node_latencies_ms": _record_node_latency(state, "request_approval", start),
+        }
+
     async def synthesize_research(state: AgenticResearchState) -> dict[str, Any]:
         await _acheck_guard(deps, state)
         start = time.monotonic()
@@ -773,6 +872,7 @@ def build_nodes(deps: AgenticWorkflowDependencies) -> dict[str, Any]:
         "discover_literature": discover_literature,
         "evaluate_sufficiency": evaluate_sufficiency,
         "refine_queries": refine_queries,
+        "request_approval": request_approval,
         "synthesize_research": synthesize_research,
         "validate_citations": validate_citations,
         "persist_artifacts": persist_artifacts,

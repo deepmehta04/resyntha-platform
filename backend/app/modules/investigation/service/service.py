@@ -46,7 +46,12 @@ class InvestigationService:
         self._timeline = TimelineService(session)
         self._session = session
 
-    def create_investigation(self, request: CreateInvestigationRequest) -> InvestigationResponse:
+    def create_investigation(
+        self,
+        request: CreateInvestigationRequest,
+        *,
+        owner_id: str | None = None,
+    ) -> InvestigationResponse:
         """Create a new investigation and return its response representation."""
         from app.metrics import get_metrics_service
 
@@ -55,6 +60,7 @@ class InvestigationService:
             title=request.title,
             topic=request.topic,
             paper_limit=request.paper_limit,
+            owner_id=owner_id,
             status=InvestigationStatus.CREATED,
         )
         saved = self._repository.create(investigation)
@@ -93,7 +99,13 @@ class InvestigationService:
             select(Execution)
             .where(
                 Execution.investigation_id == investigation_id,
-                Execution.status.in_([ExecutionStatus.PENDING, ExecutionStatus.RUNNING]),
+                Execution.status.in_(
+                    [
+                        ExecutionStatus.PENDING,
+                        ExecutionStatus.RUNNING,
+                        ExecutionStatus.WAITING_FOR_APPROVAL,
+                    ]
+                ),
             )
             .limit(1)
         )

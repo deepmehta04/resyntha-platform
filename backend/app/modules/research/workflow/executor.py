@@ -8,9 +8,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.types import Command
 
 from app.config import get_settings
 from app.config.settings import parse_retrieval_providers
+from app.contracts import ApprovalResumeDecision
 from app.core.llm.base import BaseLLMProvider
 from app.metrics import get_metrics_service
 from app.modules.research.agents.planning import ResearchPlanningAgent
@@ -59,6 +61,9 @@ class AgenticWorkflowResult:
     recovery_decision: str = CheckpointRecoveryDecision.START_FRESH.value
     resumed_from_checkpoint_id: str | None = None
     resumed_next_nodes: tuple[str, ...] = ()
+    interrupt_id: str | None = None
+    interrupt_checkpoint_id: str | None = None
+    approval_payload: dict[str, Any] | None = None
 
 
 def build_default_workflow_dependencies(
@@ -127,8 +132,11 @@ class AgenticWorkflowExecutor:
         paper_limit: int = 10,
         max_total_papers: int = 30,
         max_refinements: int = 2,
+        human_approval_enabled: bool = False,
+        resume_decision: ApprovalResumeDecision | None = None,
     ) -> AgenticWorkflowResult:
         """Compile-invoke the workflow and emit validated result + metrics."""
+        effective_human_approval = bool(human_approval_enabled and self._checkpointer is not None)
         initial_state = build_initial_state(
             investigation_id=investigation_id,
             research_question=research_question,
@@ -139,6 +147,7 @@ class AgenticWorkflowExecutor:
             paper_limit=paper_limit,
             max_total_papers=max_total_papers,
             max_refinements=max_refinements,
+            human_approval_enabled=effective_human_approval,
         )
 
         # Defense-in-depth LangGraph step limit consistent with actual node topology:
@@ -203,7 +212,39 @@ class AgenticWorkflowExecutor:
             recursion_limit=max_steps,
         )
 
-        if recovery_decision == CheckpointRecoveryDecision.RECONCILE_COMPLETED:
+        if recovery_decision == CheckpointRecoveryDecision.PAUSE_FOR_APPROVAL:
+            import asyncio
+
+            if self._deps.guard_fn is not None:
+                await asyncio.to_thread(self._deps.guard_fn)
+            if resume_decision is not None:
+                final_raw = await self._compiled.ainvoke(
+                    Command(resume=resume_decision.model_dump(mode="json")),
+                    config=invoke_config,  # type: ignore[arg-type]
+                )
+            else:
+                duration = round(time.monotonic() - start, 3)
+                assert inspection.completed_state is not None
+                pause_state = dict(inspection.completed_state)
+                usage = WorkflowTokenUsage.model_validate(pause_state.get("token_usage") or {})
+                return AgenticWorkflowResult(
+                    terminal_outcome=WorkflowTerminalOutcome.WAITING_FOR_APPROVAL,
+                    state=pause_state,  # type: ignore[arg-type]
+                    token_usage=usage,
+                    persisted_artifact_ids=dict(pause_state.get("persisted_artifact_ids") or {}),
+                    failure_reason=None,
+                    error_message=None,
+                    duration_seconds=duration,
+                    thread_id=identity.thread_id,
+                    checkpoint_ns=identity.checkpoint_ns,
+                    recovery_decision=recovery_decision.value,
+                    resumed_from_checkpoint_id=resumed_from_checkpoint_id,
+                    resumed_next_nodes=resumed_next_nodes,
+                    interrupt_id=inspection.interrupt_id,
+                    interrupt_checkpoint_id=resumed_from_checkpoint_id,
+                    approval_payload=inspection.interrupt_payload,
+                )
+        elif recovery_decision == CheckpointRecoveryDecision.RECONCILE_COMPLETED:
             import asyncio
 
             if self._deps.guard_fn is not None:
@@ -222,7 +263,7 @@ class AgenticWorkflowExecutor:
                         )
 
                 await asyncio.to_thread(_verify_artifacts_sync)
-            final_raw: dict[str, Any] = dict(completed_snapshot)
+            final_raw = dict(completed_snapshot)
         elif recovery_decision == CheckpointRecoveryDecision.RESUME_INCOMPLETE:
             import asyncio
 
@@ -238,6 +279,50 @@ class AgenticWorkflowExecutor:
                 config=invoke_config,  # type: ignore[arg-type]
             )
         duration = round(time.monotonic() - start, 3)
+
+        raw_interrupts = final_raw.get("__interrupt__") or ()
+        if raw_interrupts:
+            first_interrupt = raw_interrupts[0]
+            interrupt_id = str(getattr(first_interrupt, "id", "") or "")
+            interrupt_val = getattr(first_interrupt, "value", None)
+            interrupt_payload = dict(interrupt_val) if isinstance(interrupt_val, dict) else {}
+            latest_ckpt_id = resumed_from_checkpoint_id
+            if self._checkpointer is not None:
+                latest_tup = await self._checkpointer.aget_tuple(invoke_config)  # type: ignore[arg-type]
+                if latest_tup is not None and isinstance(latest_tup.checkpoint, dict):
+                    raw_id = latest_tup.checkpoint.get("id")
+                    if raw_id:
+                        latest_ckpt_id = str(raw_id)
+            usage = WorkflowTokenUsage.model_validate(final_raw.get("token_usage") or {})
+            get_metrics_service().workflow_runs_total.inc(
+                workflow_mode="agentic",
+                outcome=WorkflowTerminalOutcome.WAITING_FOR_APPROVAL.value,
+            )
+            logger.info(
+                "agentic_workflow_interrupted_for_approval",
+                execution_id=str(execution_id) if execution_id else None,
+                investigation_id=str(investigation_id),
+                thread_id=identity.thread_id if checkpoint_enabled else None,
+                interrupt_id=interrupt_id,
+                checkpoint_id=latest_ckpt_id,
+            )
+            return AgenticWorkflowResult(
+                terminal_outcome=WorkflowTerminalOutcome.WAITING_FOR_APPROVAL,
+                state=final_raw,  # type: ignore[arg-type]
+                token_usage=usage,
+                persisted_artifact_ids=dict(final_raw.get("persisted_artifact_ids") or {}),
+                failure_reason=None,
+                error_message=None,
+                duration_seconds=duration,
+                thread_id=identity.thread_id if checkpoint_enabled else None,
+                checkpoint_ns=identity.checkpoint_ns,
+                recovery_decision=recovery_decision.value,
+                resumed_from_checkpoint_id=resumed_from_checkpoint_id,
+                resumed_next_nodes=resumed_next_nodes,
+                interrupt_id=interrupt_id or None,
+                interrupt_checkpoint_id=latest_ckpt_id,
+                approval_payload=interrupt_payload,
+            )
 
         outcome = WorkflowTerminalOutcome(
             final_raw.get("terminal_outcome") or WorkflowTerminalOutcome.FAILED.value

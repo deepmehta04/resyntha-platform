@@ -14,6 +14,7 @@ class ExecutionOutcome(StrEnum):
 
     PENDING = "pending"
     RUNNING = "running"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
     RETRY_SCHEDULED = "retry_scheduled"
     SUCCEEDED = "succeeded"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
@@ -22,6 +23,7 @@ class ExecutionOutcome(StrEnum):
     RETRY_EXHAUSTED = "retry_exhausted"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    REJECTED = "rejected"
 
 
 _RETRY_EXHAUSTED_REASONS = frozenset(
@@ -45,6 +47,7 @@ class ExecutionResponse(BaseModel):
     outcome: ExecutionOutcome = ExecutionOutcome.PENDING
     workflow_mode: str = "legacy"
     failure_reason: str | None = None
+    pending_approval_id: uuid.UUID | None = None
     trigger: str
     created_by: str | None
     started_at: datetime | None
@@ -74,6 +77,14 @@ class ExecutionResponse(BaseModel):
 
         if self.status == ExecutionStatus.PENDING:
             self.outcome = ExecutionOutcome.PENDING
+        elif self.status == ExecutionStatus.WAITING_FOR_APPROVAL:
+            self.outcome = ExecutionOutcome.WAITING_FOR_APPROVAL
+            raw_app_id = meta.get("pending_approval_id")
+            if isinstance(raw_app_id, str) and raw_app_id:
+                try:
+                    self.pending_approval_id = uuid.UUID(raw_app_id)
+                except ValueError:
+                    self.pending_approval_id = None
         elif self.status == ExecutionStatus.RUNNING:
             self.outcome = (
                 ExecutionOutcome.RETRY_SCHEDULED
@@ -82,6 +93,8 @@ class ExecutionResponse(BaseModel):
             )
         elif self.status == ExecutionStatus.CANCELLED:
             self.outcome = ExecutionOutcome.CANCELLED
+        elif self.status == ExecutionStatus.REJECTED:
+            self.outcome = ExecutionOutcome.REJECTED
         elif self.status == ExecutionStatus.COMPLETED:
             insufficient = bool(meta.get("insufficient_evidence")) or (
                 meta.get("terminal_outcome") == ExecutionOutcome.INSUFFICIENT_EVIDENCE.value

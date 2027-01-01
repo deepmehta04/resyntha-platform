@@ -135,6 +135,84 @@ class ExecutionRepository:
             attempt_number=attempt_number,
         )
 
+    def claim_execution_for_approval(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        approval_id: uuid.UUID,
+        owner_token: str,
+        lease_ttl_seconds: float,
+        now: datetime | None = None,
+    ) -> ExecutionOwnershipContext | None:
+        """Atomically claim a ``WAITING_FOR_APPROVAL`` or reclaimable ``RUNNING`` execution.
+
+        Succeeds iff a matching ``ExecutionApproval(id=approval_id, status=APPROVED)``
+        exists for *execution_id* and the execution is either awaiting resume
+        (``WAITING_FOR_APPROVAL``) or reclaimable in ``RUNNING`` (e.g. crash
+        after resume claim before graph finished).
+        """
+        from app.modules.approval.domain.models import ApprovalStatus, ExecutionApproval
+
+        current_time = _resolve_now(self._session, now)
+        expires_at = current_time + timedelta(seconds=lease_ttl_seconds)
+
+        approved_exists = (
+            select(ExecutionApproval.id)
+            .where(
+                ExecutionApproval.id == approval_id,
+                ExecutionApproval.execution_id == execution_id,
+                ExecutionApproval.status == ApprovalStatus.APPROVED,
+            )
+            .exists()
+        )
+
+        stmt = (
+            update(Execution)
+            .where(
+                Execution.id == execution_id,
+                approved_exists,
+                or_(
+                    Execution.status == ExecutionStatus.WAITING_FOR_APPROVAL,
+                    (Execution.status == ExecutionStatus.RUNNING)
+                    & or_(
+                        (Execution.owner_token.is_(None))
+                        & or_(
+                            Execution.retry_after.is_(None),
+                            Execution.retry_after <= current_time,
+                        ),
+                        Execution.lease_expires_at.is_(None),
+                        Execution.lease_expires_at < current_time,
+                    ),
+                ),
+            )
+            .values(
+                status=ExecutionStatus.RUNNING,
+                started_at=func.coalesce(Execution.started_at, current_time),
+                owner_token=owner_token,
+                lease_expires_at=expires_at,
+                heartbeat_at=current_time,
+                retry_after=None,
+                ownership_version=Execution.ownership_version + 1,
+                attempt_number=Execution.attempt_number + 1,
+                updated_at=current_time,
+            )
+            .execution_options(synchronize_session=False)
+            .returning(Execution.ownership_version, Execution.attempt_number)
+        )
+        row = self._session.execute(stmt).first()
+        if row is None:
+            return None
+
+        self._session.commit()
+        self._session.expire_all()
+        ownership_version, attempt_number = int(row[0]), int(row[1])
+        return ExecutionOwnershipContext(
+            execution_id=execution_id,
+            owner_token=owner_token,
+            ownership_version=ownership_version,
+            attempt_number=attempt_number,
+        )
+
     def renew_lease(
         self,
         ownership: ExecutionOwnershipContext,

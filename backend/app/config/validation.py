@@ -169,6 +169,12 @@ def validate_settings(settings: Settings) -> None:
         db_scheme = urlparse(settings.DATABASE_URL).scheme
         if db_scheme not in ("postgresql", "postgresql+psycopg", "postgresql+asyncpg"):
             errors.append("AGENTIC_CHECKPOINT_ENABLED requires a PostgreSQL DATABASE_URL")
+    if settings.AGENTIC_HUMAN_APPROVAL_ENABLED and not settings.AGENTIC_CHECKPOINT_ENABLED:
+        errors.append("AGENTIC_HUMAN_APPROVAL_ENABLED requires AGENTIC_CHECKPOINT_ENABLED=true")
+    if settings.APPROVAL_DISPATCH_MAX_ATTEMPTS < 1:
+        errors.append("APPROVAL_DISPATCH_MAX_ATTEMPTS must be at least 1")
+    if settings.APPROVAL_DISPATCH_STALE_SECONDS <= 0:
+        errors.append("APPROVAL_DISPATCH_STALE_SECONDS must be greater than 0")
 
     # --- Request size limits ---
     if settings.MAX_REQUEST_SIZE <= 0:
