@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
@@ -48,11 +48,17 @@ class PreparedDispatch:
     attempt: int = 0
 
 
+def _as_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
 def prepare_outbox_dispatch(
     session: Session,
     outbox_id: uuid.UUID,
     *,
     now: datetime | None = None,
+    stale_dispatched_seconds: float = 60.0,
+    enforce_due: bool = True,
 ) -> PreparedDispatch:
     """Atomically claim/advance attempt state in PostgreSQL before awaiting Redis."""
     repo = ApprovalRepository(session)
@@ -64,7 +70,7 @@ def prepare_outbox_dispatch(
 
     approval = repo.get_by_id(entry.approval_id, for_update=True)
     execution = exec_repo.get_by_id(entry.execution_id, for_update=True)
-    current_time = now if now is not None else _current_db_time(session)
+    current_time = _as_utc(now if now is not None else _current_db_time(session))
 
     if execution is None or approval is None:
         entry.status = OutboxStatus.FAILED
@@ -82,6 +88,24 @@ def prepare_outbox_dispatch(
         entry.status = OutboxStatus.COMPLETED
         session.commit()
         return PreparedDispatch(action="already_claimed")
+
+    if entry.status == OutboxStatus.COMPLETED:
+        session.rollback()
+        return PreparedDispatch(action="already_claimed")
+    if entry.status == OutboxStatus.FAILED:
+        session.rollback()
+        return PreparedDispatch(action="failed")
+
+    if enforce_due:
+        if entry.status == OutboxStatus.PENDING and entry.next_attempt_at is not None:
+            if _as_utc(entry.next_attempt_at) > current_time:
+                session.rollback()
+                return PreparedDispatch(action="not_due")
+        elif entry.status == OutboxStatus.DISPATCHED:
+            stale_cutoff = current_time - timedelta(seconds=stale_dispatched_seconds)
+            if entry.dispatched_at is None or _as_utc(entry.dispatched_at) >= stale_cutoff:
+                session.rollback()
+                return PreparedDispatch(action="not_due")
 
     if entry.attempts >= entry.max_attempts:
         from app.workers.retrieval_job import _finalize_execution
@@ -187,9 +211,17 @@ async def dispatch_outbox_entry(
     *,
     enqueue_fn: EnqueueApprovalResumeFn,
     now: datetime | None = None,
+    stale_dispatched_seconds: float = 60.0,
+    enforce_due: bool = True,
 ) -> tuple[bool, str]:
     """Dispatch a single ``ApprovalDispatchOutbox`` row to ARQ safely."""
-    prepared = prepare_outbox_dispatch(session, outbox_id, now=now)
+    prepared = prepare_outbox_dispatch(
+        session,
+        outbox_id,
+        now=now,
+        stale_dispatched_seconds=stale_dispatched_seconds,
+        enforce_due=enforce_due,
+    )
     if prepared.action != "dispatch":
         return False, prepared.action
 
@@ -231,13 +263,14 @@ async def sweep_approval_dispatch_outbox(
         seen_ids.append(entry.id)
         report.scanned += 1
         was_retry = entry.attempts > 0
-        session.rollback()
 
         ok, outcome = await dispatch_outbox_entry(
             session,
             entry.id,
             enqueue_fn=enqueue_fn,
             now=now,
+            stale_dispatched_seconds=stale_dispatched_seconds,
+            enforce_due=True,
         )
         if ok:
             report.dispatched += 1

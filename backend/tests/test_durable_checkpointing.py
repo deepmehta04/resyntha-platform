@@ -1154,17 +1154,21 @@ class TestPostgreSQLDurableCheckpointing:
                 max_tokens: int = 4096,
             ):
                 if response_model.__name__ == "_RawSufficiencyPayload":
-                    with pg_factory() as reclaim_db:
-                        reclaim_db.execute(
-                            text(
-                                "UPDATE executions "
-                                "SET owner_token = 'worker-b-reclaimed', "
-                                "    ownership_version = ownership_version + 1 "
-                                "WHERE id = :id"
-                            ),
-                            {"id": exec_id},
-                        )
-                        reclaim_db.commit()
+
+                    def _reclaim_sync() -> None:
+                        with pg_factory() as reclaim_db:
+                            reclaim_db.execute(
+                                text(
+                                    "UPDATE executions "
+                                    "SET owner_token = 'worker-b-reclaimed', "
+                                    "    ownership_version = ownership_version + 1 "
+                                    "WHERE id = :id"
+                                ),
+                                {"id": exec_id},
+                            )
+                            reclaim_db.commit()
+
+                    await asyncio.to_thread(_reclaim_sync)
                 if response_model.__name__ == "_RawSynthesisPayload":
                     ids = re.findall(r'"paper_id":\s*"([0-9a-f-]{36})"', user_prompt)
                     self._queue.appendleft(_synthesis_payload_for_first_paper(ids))

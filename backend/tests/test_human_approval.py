@@ -23,7 +23,13 @@ from sqlalchemy.orm import sessionmaker
 from app.config import get_settings
 from app.main import app
 from app.metrics import get_metrics_service, reset_metrics_service
+from app.modules.approval.dispatcher import (
+    dispatch_outbox_entry,
+    prepare_outbox_dispatch,
+    sweep_approval_dispatch_outbox,
+)
 from app.modules.approval.domain.models import (
+    ApprovalDispatchOutbox,
     ApprovalStatus,
     ExecutionApproval,
     OutboxStatus,
@@ -937,3 +943,216 @@ class TestHumanInTheLoopApprovalPG:
                 self._delete_thread_rows(pg_url, t_auto)
         finally:
             self._delete_thread_rows(pg_url, thread_id)
+
+    def test_outbox_crash_windows_racing_dispatchers_and_post_approval_cancel(
+        self, pg_url: str, pg_factory, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._configure_env(pg_url, pg_factory, monkeypatch)
+
+        # 1) Two dispatchers race for the same due outbox event on real PostgreSQL
+        with pg_factory() as db:
+            inv_r, exec_r = _seed_owned(
+                db, owner_id="alice", exec_status=ExecutionStatus.WAITING_FOR_APPROVAL
+            )
+            now_r = datetime.now(UTC)
+            app_r = ExecutionApproval(
+                execution_id=exec_r.id,
+                investigation_id=inv_r.id,
+                status=ApprovalStatus.APPROVED,
+                interrupt_id="int-race",
+                thread_id=f"resyntha:research:exec:{exec_r.id}",
+                requested_stage="synthesize_research",
+                review_payload={"research_question": "race q"},
+                requested_at=now_r,
+                decided_at=now_r,
+                decided_by="alice",
+            )
+            db.add(app_r)
+            db.flush()
+            ob_r = ApprovalDispatchOutbox(
+                approval_id=app_r.id,
+                execution_id=exec_r.id,
+                investigation_id=inv_r.id,
+                status=OutboxStatus.PENDING,
+                attempts=0,
+                max_attempts=5,
+                next_attempt_at=now_r - timedelta(seconds=1),
+            )
+            db.add(ob_r)
+            db.commit()
+            ob_r_id, app_r_id = ob_r.id, app_r.id
+
+        race_enqueued: list[tuple[str, str]] = []
+        race_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        async def _race_enqueue(eid: str, aid: str) -> str:
+            with race_lock:
+                race_enqueued.append((eid, aid))
+            return f"job-race-{len(race_enqueued)}"
+
+        def _worker_dispatch() -> tuple[bool, str]:
+            with pg_factory() as local_db:
+                barrier.wait(timeout=5)
+                return asyncio.run(
+                    dispatch_outbox_entry(local_db, ob_r_id, enqueue_fn=_race_enqueue)
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker_dispatch)
+            f2 = pool.submit(_worker_dispatch)
+            r1, r2 = f1.result(), f2.result()
+
+        outcomes = sorted([r1[1], r2[1]])
+        assert outcomes == ["dispatched", "not_due"]
+        assert len(race_enqueued) == 1
+        with pg_factory() as db:
+            ob_checked = ApprovalRepository(db).get_outbox_by_id(ob_r_id)
+            assert ob_checked is not None
+            assert ob_checked.attempts == 1
+            assert ob_checked.status == OutboxStatus.DISPATCHED
+
+        # 2) Dispatcher crashes AFTER claiming outbox (prepare_outbox_dispatch) BEFORE enqueue,
+        # then recovers once backoff due window elapses.
+        with pg_factory() as db:
+            inv_c, exec_c = _seed_owned(
+                db, owner_id="alice", exec_status=ExecutionStatus.WAITING_FOR_APPROVAL
+            )
+            now_c = datetime.now(UTC)
+            app_c = ExecutionApproval(
+                execution_id=exec_c.id,
+                investigation_id=inv_c.id,
+                status=ApprovalStatus.APPROVED,
+                interrupt_id="int-crash-claim",
+                thread_id=f"resyntha:research:exec:{exec_c.id}",
+                requested_stage="synthesize_research",
+                review_payload={"research_question": "crash claim q"},
+                requested_at=now_c,
+                decided_at=now_c,
+                decided_by="alice",
+            )
+            db.add(app_c)
+            db.flush()
+            ob_c = ApprovalDispatchOutbox(
+                approval_id=app_c.id,
+                execution_id=exec_c.id,
+                investigation_id=inv_c.id,
+                status=OutboxStatus.PENDING,
+                attempts=0,
+                max_attempts=5,
+                next_attempt_at=now_c - timedelta(seconds=1),
+            )
+            db.add(ob_c)
+            db.commit()
+            ob_c_id, exec_c_id, app_c_id = ob_c.id, exec_c.id, app_c.id
+
+        with pg_factory() as db:
+            prep = prepare_outbox_dispatch(db, ob_c_id, now=now_c)
+            assert prep.action == "dispatch" and prep.attempt == 1
+        # Process crashes before calling enqueue_fn -> outbox remains PENDING with attempts=1
+
+        reconciled_enqueued: list[tuple[str, str]] = []
+
+        async def _rec_enqueue(eid: str, aid: str) -> str:
+            reconciled_enqueued.append((eid, aid))
+            return "job-rec-1"
+
+        # Before backoff expires: immediate dispatch skips (not_due)
+        with pg_factory() as db:
+            ok_early, reason_early = asyncio.run(
+                dispatch_outbox_entry(db, ob_c_id, enqueue_fn=_rec_enqueue, now=now_c)
+            )
+            assert not ok_early and reason_early == "not_due"
+
+        # After backoff expires: sweep dispatches cleanly
+        with pg_factory() as db:
+            rep = asyncio.run(
+                sweep_approval_dispatch_outbox(
+                    db, enqueue_fn=_rec_enqueue, now=now_c + timedelta(seconds=10)
+                )
+            )
+            assert rep.dispatched >= 1
+            assert (str(exec_c_id), str(app_c_id)) in reconciled_enqueued
+
+        # 3) Crash AFTER enqueue_fn BEFORE marking DISPATCHED -> if worker already claimed,
+        # next sweep reconciles outbox to COMPLETED without re-enqueueing!
+        with pg_factory() as db:
+            ob_done = ApprovalRepository(db).get_outbox_by_id(ob_c_id)
+            assert ob_done is not None
+            ob_done.status = OutboxStatus.PENDING
+            ob_done.next_attempt_at = now_c - timedelta(seconds=1)
+            db.commit()
+            claim = ExecutionService(db).claim_execution_for_approval(
+                exec_c_id,
+                approval_id=app_c_id,
+                owner_token="worker-already-claimed",
+                lease_ttl_seconds=60.0,
+            )
+            assert claim is not None
+
+        reconciled_enqueued.clear()
+        with pg_factory() as db:
+            ok_after_claim, reason_after_claim = asyncio.run(
+                dispatch_outbox_entry(db, ob_c_id, enqueue_fn=_rec_enqueue, now=now_c)
+            )
+            assert not ok_after_claim and reason_after_claim == "already_claimed"
+            assert reconciled_enqueued == []
+            ob_completed = ApprovalRepository(db).get_outbox_by_id(ob_c_id)
+            assert ob_completed is not None and ob_completed.status == OutboxStatus.COMPLETED
+
+        # 4) Delayed resume job arriving AFTER execution cancelled -> exits cleanly, no LLM calls
+        with pg_factory() as db:
+            inv_x, exec_x = _seed_owned(
+                db, owner_id="alice", exec_status=ExecutionStatus.WAITING_FOR_APPROVAL
+            )
+            now_x = datetime.now(UTC)
+            app_x = ExecutionApproval(
+                execution_id=exec_x.id,
+                investigation_id=inv_x.id,
+                status=ApprovalStatus.APPROVED,
+                interrupt_id="int-post-cancel",
+                thread_id=f"resyntha:research:exec:{exec_x.id}",
+                requested_stage="synthesize_research",
+                review_payload={"research_question": "cancel after approve q"},
+                requested_at=now_x,
+                decided_at=now_x,
+                decided_by="alice",
+            )
+            db.add(app_x)
+            db.flush()
+            ob_x = ApprovalDispatchOutbox(
+                approval_id=app_x.id,
+                execution_id=exec_x.id,
+                investigation_id=inv_x.id,
+                status=OutboxStatus.DISPATCHED,
+                attempts=1,
+                max_attempts=5,
+                next_attempt_at=now_x,
+                dispatched_at=now_x,
+            )
+            db.add(ob_x)
+            db.commit()
+            exec_x_id, app_x_id, ob_x_id = exec_x.id, app_x.id, ob_x.id
+
+        with pg_factory() as db:
+            ExecutionService(db).update_execution(
+                exec_x_id, UpdateExecutionRequest(status=ExecutionStatus.CANCELLED)
+            )
+
+        llm_never = _RecordingLLM({})
+        monkeypatch.setattr(
+            "app.workers.retrieval_job.ProviderFactory.create", lambda *_a, **_kw: llm_never
+        )
+        asyncio.run(
+            resume_approved_execution_job(
+                {"job_try": 1, "job_id": "delayed-after-cancel"}, str(exec_x_id), str(app_x_id)
+            )
+        )
+        assert llm_never.calls == []
+        with pg_factory() as db:
+            ex_after = ExecutionService(db).get_execution(exec_x_id)
+            ob_after = ApprovalRepository(db).get_outbox_by_id(ob_x_id)
+            assert ex_after is not None and ex_after.status == ExecutionStatus.CANCELLED
+            assert ob_after is not None and ob_after.status == OutboxStatus.FAILED
+            assert ob_after.last_error == "execution_cancelled"
+            assert app_r_id is not None
