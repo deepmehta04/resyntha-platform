@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -49,19 +50,29 @@ _ALLOWED_TRANSITIONS: dict[ExecutionStatus, set[ExecutionStatus]] = {
     },
     ExecutionStatus.RUNNING: {
         ExecutionStatus.RUNNING,
+        ExecutionStatus.WAITING_FOR_APPROVAL,
         ExecutionStatus.COMPLETED,
         ExecutionStatus.FAILED,
         ExecutionStatus.CANCELLED,
     },
+    ExecutionStatus.WAITING_FOR_APPROVAL: {
+        ExecutionStatus.WAITING_FOR_APPROVAL,
+        ExecutionStatus.RUNNING,
+        ExecutionStatus.REJECTED,
+        ExecutionStatus.CANCELLED,
+        ExecutionStatus.FAILED,
+    },
     ExecutionStatus.COMPLETED: {ExecutionStatus.COMPLETED},
     ExecutionStatus.FAILED: {ExecutionStatus.FAILED},
     ExecutionStatus.CANCELLED: {ExecutionStatus.CANCELLED},
+    ExecutionStatus.REJECTED: {ExecutionStatus.REJECTED},
 }
 
 _TERMINAL_STATUSES = (
     ExecutionStatus.COMPLETED,
     ExecutionStatus.FAILED,
     ExecutionStatus.CANCELLED,
+    ExecutionStatus.REJECTED,
 )
 
 
@@ -73,12 +84,18 @@ class ExecutionService:
         self._session = session
 
     def has_active_execution(self, investigation_id: uuid.UUID) -> bool:
-        """Return ``True`` if the investigation has a PENDING or RUNNING execution."""
+        """Return ``True`` if the investigation has a non-terminal active execution."""
         stmt = (
             select(Execution)
             .where(
                 Execution.investigation_id == investigation_id,
-                Execution.status.in_([ExecutionStatus.PENDING, ExecutionStatus.RUNNING]),
+                Execution.status.in_(
+                    [
+                        ExecutionStatus.PENDING,
+                        ExecutionStatus.RUNNING,
+                        ExecutionStatus.WAITING_FOR_APPROVAL,
+                    ]
+                ),
             )
             .limit(1)
             .with_for_update()
@@ -126,6 +143,24 @@ class ExecutionService:
         """Atomically acquire or reclaim the worker lease for *execution_id*."""
         return self._repository.claim_execution(
             execution_id,
+            owner_token=owner_token,
+            lease_ttl_seconds=lease_ttl_seconds,
+            now=now,
+        )
+
+    def claim_execution_for_approval(
+        self,
+        execution_id: uuid.UUID,
+        *,
+        approval_id: uuid.UUID,
+        owner_token: str,
+        lease_ttl_seconds: float,
+        now: datetime | None = None,
+    ) -> ExecutionOwnershipContext | None:
+        """Atomically claim a ``WAITING_FOR_APPROVAL`` execution backed by an approval."""
+        return self._repository.claim_execution_for_approval(
+            execution_id,
+            approval_id=approval_id,
             owner_token=owner_token,
             lease_ttl_seconds=lease_ttl_seconds,
             now=now,
@@ -207,9 +242,51 @@ class ExecutionService:
             if request.status == ExecutionStatus.RUNNING and execution.started_at is None:
                 execution.started_at = datetime.now(UTC)
             if request.status in _TERMINAL_STATUSES:
-                execution.completed_at = datetime.now(UTC)
+                now_utc = datetime.now(UTC)
+                execution.completed_at = now_utc
                 execution.lease_expires_at = None
                 execution.retry_after = None
+                if request.status == ExecutionStatus.CANCELLED:
+                    bind = self._session.get_bind()
+                    if sa_inspect(bind).has_table("execution_approvals"):
+                        from app.modules.approval.domain.models import (
+                            ApprovalDispatchOutbox,
+                            ApprovalStatus,
+                            ExecutionApproval,
+                            OutboxStatus,
+                        )
+
+                        open_approvals = list(
+                            self._session.scalars(
+                                select(ExecutionApproval)
+                                .where(
+                                    ExecutionApproval.execution_id == execution.id,
+                                    ExecutionApproval.status == ApprovalStatus.PENDING,
+                                )
+                                .with_for_update()
+                            ).all()
+                        )
+                        for app_row in open_approvals:
+                            app_row.status = ApprovalStatus.CANCELLED
+                            app_row.decided_at = now_utc
+                            app_row.decided_by = app_row.decided_by or "system:cancelled"
+                            app_row.decision_reason = "Execution cancelled"
+                        if sa_inspect(bind).has_table("approval_dispatch_outbox"):
+                            pending_outbox = list(
+                                self._session.scalars(
+                                    select(ApprovalDispatchOutbox)
+                                    .where(
+                                        ApprovalDispatchOutbox.execution_id == execution.id,
+                                        ApprovalDispatchOutbox.status.in_(
+                                            [OutboxStatus.PENDING, OutboxStatus.DISPATCHED]
+                                        ),
+                                    )
+                                    .with_for_update()
+                                ).all()
+                            )
+                            for ob in pending_outbox:
+                                ob.status = OutboxStatus.FAILED
+                                ob.last_error = "execution_cancelled"
 
         updated = self._repository.update(execution)
         self._session.commit()

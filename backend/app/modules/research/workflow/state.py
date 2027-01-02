@@ -14,6 +14,8 @@ class WorkflowTerminalOutcome(StrEnum):
 
     SUCCEEDED = "succeeded"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
+    REJECTED = "rejected"
     VALIDATION_FAILED = "validation_failed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -65,6 +67,7 @@ class AgenticResearchState(TypedDict):
     max_total_papers: int
     max_refinements: int
     refinement_iteration: int
+    human_approval_enabled: bool
     plan: dict[str, Any] | None
     pending_queries: list[str]
     executed_queries: list[str]
@@ -74,6 +77,7 @@ class AgenticResearchState(TypedDict):
     validated_papers: list[dict[str, Any]]
     sufficiency: dict[str, Any] | None
     refinement_history: list[dict[str, Any]]
+    approval_decision: dict[str, Any] | None
     synthesis_evidence_ids: list[str]
     synthesis: dict[str, Any] | None
     citation_verification: dict[str, Any] | None
@@ -97,6 +101,7 @@ def build_initial_state(
     paper_limit: int = 10,
     max_total_papers: int = 30,
     max_refinements: int = 2,
+    human_approval_enabled: bool = False,
 ) -> AgenticResearchState:
     """Validate inputs via ``WorkflowStateSnapshot`` and build initial graph state."""
     snapshot = WorkflowStateSnapshot(
@@ -122,6 +127,7 @@ def build_initial_state(
         max_total_papers=snapshot.max_total_papers,
         max_refinements=snapshot.max_refinements,
         refinement_iteration=snapshot.refinement_iteration,
+        human_approval_enabled=human_approval_enabled,
         plan=None,
         pending_queries=[],
         executed_queries=[],
@@ -131,6 +137,7 @@ def build_initial_state(
         validated_papers=[],
         sufficiency=None,
         refinement_history=[],
+        approval_decision=None,
         synthesis_evidence_ids=[],
         synthesis=None,
         citation_verification=None,

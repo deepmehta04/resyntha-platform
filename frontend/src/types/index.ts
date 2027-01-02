@@ -9,10 +9,12 @@ export type InvestigationStatus =
   | "validating"
   | "extracting"
   | "analyzing"
+  | "waiting_for_approval"
   | "generating"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "rejected";
 
 export type TimelineStage =
   | "created"
@@ -21,10 +23,12 @@ export type TimelineStage =
   | "validating"
   | "extracting"
   | "analyzing"
+  | "waiting_for_approval"
   | "generating"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "rejected";
 
 export type TimelineStatus =
   | "success"
@@ -54,9 +58,23 @@ export type ArtifactStatus =
 export type ExecutionStatus =
   | "pending"
   | "running"
+  | "waiting_for_approval"
   | "failed"
   | "completed"
+  | "cancelled"
+  | "rejected";
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
   | "cancelled";
+
+export type ApprovalOutboxStatus =
+  | "pending"
+  | "dispatched"
+  | "completed"
+  | "failed";
 
 export type ExecutionStageStatus =
   | "pending"
@@ -135,6 +153,10 @@ export interface Execution {
   id: string;
   investigation_id: string;
   status: ExecutionStatus;
+  outcome?: string;
+  workflow_mode?: string;
+  failure_reason?: string | null;
+  pending_approval_id?: string | null;
   trigger: string;
   created_by: string | null;
   started_at: string | null;
@@ -142,6 +164,86 @@ export interface Execution {
   created_at: string;
   updated_at: string;
   metadata: Record<string, unknown>;
+}
+
+export interface ApprovalPaperSummary {
+  paper_id: string;
+  title: string;
+  abstract_snippet?: string;
+  year: number | null;
+  venue: string | null;
+  source: string;
+  score: number;
+  validation_status: string | null;
+  doi: string | null;
+  url: string | null;
+}
+
+export interface ApprovalSufficiencyContext {
+  sufficiency_status?: string;
+  sufficient_for_synthesis?: boolean;
+  usable_paper_count?: number;
+  provider_diversity_count?: number;
+  covered_questions?: string[];
+  uncovered_questions?: string[];
+  missing_aspects?: string[];
+  rationale?: string;
+  deterministic_override_reason?: string | null;
+}
+
+export interface ApprovalReviewPayload {
+  execution_id: string | null;
+  investigation_id: string;
+  requested_stage: string;
+  research_question: string;
+  plan_objective: string | null;
+  key_questions: string[];
+  sub_queries: string[];
+  executed_queries: string[];
+  paper_count: number;
+  usable_paper_count: number;
+  papers: ApprovalPaperSummary[];
+  validation_summary: Record<string, unknown> | null;
+  sufficiency: ApprovalSufficiencyContext | null;
+  refinement_history: Record<string, unknown>[];
+  warnings: string[];
+  requested_at: string;
+}
+
+export interface ExecutionApproval {
+  id: string;
+  execution_id: string;
+  investigation_id: string;
+  status: ApprovalStatus;
+  interrupt_id: string;
+  checkpoint_id: string | null;
+  thread_id: string;
+  requested_stage: string;
+  review_payload: ApprovalReviewPayload;
+  requested_at: string;
+  decided_at: string | null;
+  decided_by: string | null;
+  decision_reason: string | null;
+  decision_note: string | null;
+  dispatch_status?: ApprovalOutboxStatus | null;
+  dispatch_attempts?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApproveExecutionRequest {
+  note?: string | null;
+}
+
+export interface RejectExecutionRequest {
+  reason: string;
+  note?: string | null;
+}
+
+export interface ApprovalDecisionResponse {
+  approval: ExecutionApproval;
+  execution_status: ExecutionStatus;
+  dispatch_status: string;
 }
 
 export interface ExecutionStage {
@@ -166,10 +268,12 @@ const INVESTIGATION_MAP: Record<InvestigationStatus, StatusVariant> = {
   validating: "running",
   extracting: "running",
   analyzing: "running",
+  waiting_for_approval: "warning",
   generating: "running",
   completed: "success",
   failed: "failure",
   cancelled: "skipped",
+  rejected: "failure",
 };
 
 export function mapInvestigationStatus(s: InvestigationStatus): StatusVariant {
@@ -201,9 +305,11 @@ export function mapArtifactStatus(s: ArtifactStatus): StatusVariant {
 const EXECUTION_MAP: Record<ExecutionStatus, StatusVariant> = {
   pending: "pending",
   running: "running",
+  waiting_for_approval: "warning",
   failed: "failure",
   completed: "success",
   cancelled: "skipped",
+  rejected: "failure",
 };
 
 export function mapExecutionStatus(s: ExecutionStatus): StatusVariant {
@@ -226,7 +332,12 @@ export function mapStageStatus(s: ExecutionStageStatus): StatusVariant {
 export type ReadingStatusValue = "unread" | "reading" | "completed" | "skipped";
 
 export function isExecutionTerminal(s: ExecutionStatus): boolean {
-  return s === "completed" || s === "failed" || s === "cancelled";
+  return (
+    s === "completed" ||
+    s === "failed" ||
+    s === "cancelled" ||
+    s === "rejected"
+  );
 }
 
 /* ── Query key factory ──────────────────────────────────────── */
@@ -247,6 +358,11 @@ export const queryKeys = {
     byInvestigation: (id: string) => ["investigations", id, "executions"] as const,
     detail: (id: string) => ["executions", id] as const,
     stages: (id: string) => ["executions", id, "stages"] as const,
+  },
+  approvals: {
+    byInvestigation: (id: string) => ["investigations", id, "approvals"] as const,
+    detail: (invId: string, approvalId: string) =>
+      ["investigations", invId, "approvals", approvalId] as const,
   },
   graph: {
     byInvestigation: (id: string) => ["investigations", id, "graph"] as const,

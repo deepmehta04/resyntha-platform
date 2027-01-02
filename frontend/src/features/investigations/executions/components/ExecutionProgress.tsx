@@ -35,7 +35,13 @@ export function ExecutionProgress({
       {/* Progress label */}
       <div className="flex items-center justify-between text-sm">
         <span className="font-medium text-text-primary">
-          {isTerminal ? "Completed" : "In Progress"}
+          {execution.status === "waiting_for_approval"
+            ? "Awaiting Human Approval"
+            : execution.status === "rejected"
+              ? "Rejected"
+              : isTerminal
+                ? "Completed"
+                : "In Progress"}
         </span>
         <span className="text-xs text-text-muted">
           {completedStages}/{totalStages} stages

@@ -1,4 +1,5 @@
-import { CheckCircle2, AlertTriangle, Loader2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, PauseCircle } from "lucide-react";
+import { Link } from "react-router-dom";
 
 import { Spinner } from "@/components/ui/spinner";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -49,11 +50,14 @@ export function InvestigationProgressBanner({
     .reverse()
     .find((s) => s.status === "completed");
 
-  const phaseLabel = currentStage
-    ? prettifyStage(currentStage.stage_name)
-    : lastCompleted
-      ? prettifyStage(lastCompleted.stage_name)
-      : "Starting pipeline";
+  const waitingForApproval = execution.status === "waiting_for_approval";
+  const phaseLabel = waitingForApproval
+    ? "Awaiting human review before synthesis"
+    : currentStage
+      ? prettifyStage(currentStage.stage_name)
+      : lastCompleted
+        ? prettifyStage(lastCompleted.stage_name)
+        : "Starting pipeline";
 
   const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
   const isFailed = failed > 0;
@@ -66,18 +70,24 @@ export function InvestigationProgressBanner({
         "flex flex-col gap-3 rounded-lg border bg-surface px-4 py-3",
         isFailed
           ? "border-destructive/30 bg-destructive/5"
-          : "border-accent-default/30 bg-accent-default/5",
+          : waitingForApproval
+            ? "border-warning/40 bg-warning/5"
+            : "border-accent-default/30 bg-accent-default/5",
         className,
       )}
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
         {isFailed ? (
           <AlertTriangle className="h-4 w-4 text-destructive" />
+        ) : waitingForApproval ? (
+          <PauseCircle className="h-4 w-4 text-warning" />
         ) : (
           <Spinner size="sm" className="border-t-current" />
         )}
         <span className="font-medium text-text-primary">
-          Research is running...
+          {waitingForApproval
+            ? "Human approval required"
+            : "Research is running..."}
         </span>
         <StatusBadge
           status={mapExecutionStatus(execution.status)}
@@ -85,12 +95,21 @@ export function InvestigationProgressBanner({
         />
         <span className="text-text-muted">·</span>
         <span className="text-text-secondary">{phaseLabel}</span>
-        <span className="ml-auto text-xs text-text-muted">
-          {completed}/{total} stages
-          {failed > 0 && (
-            <span className="ml-1 text-destructive">({failed} failed)</span>
-          )}
-        </span>
+        {waitingForApproval ? (
+          <Link
+            to={`/investigations/${execution.investigation_id}/executions`}
+            className="ml-auto rounded-md bg-warning/15 px-2.5 py-1 text-xs font-medium text-warning hover:bg-warning/25"
+          >
+            Review & Decide
+          </Link>
+        ) : (
+          <span className="ml-auto text-xs text-text-muted">
+            {completed}/{total} stages
+            {failed > 0 && (
+              <span className="ml-1 text-destructive">({failed} failed)</span>
+            )}
+          </span>
+        )}
       </div>
 
       <div

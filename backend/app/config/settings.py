@@ -193,6 +193,14 @@ class Settings(BaseSettings):
     AGENTIC_CHECKPOINT_POOL_TIMEOUT: float = 10.0
 
     # ------------------------------------------------------------------
+    # Human-in-the-loop approval (Phase 3C)
+    # ------------------------------------------------------------------
+    AGENTIC_HUMAN_APPROVAL_ENABLED: bool = False
+    APPROVAL_AUTH_REQUIRED: bool = True
+    APPROVAL_DISPATCH_MAX_ATTEMPTS: int = 5
+    APPROVAL_DISPATCH_STALE_SECONDS: float = 60.0
+
+    # ------------------------------------------------------------------
     # Metrics
     # ------------------------------------------------------------------
     METRICS_ENABLED: bool = True

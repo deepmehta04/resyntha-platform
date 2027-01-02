@@ -2,7 +2,9 @@ import { useParams } from "react-router-dom";
 
 import { useExecutionsPage } from "../hooks/useExecutionsPage";
 import { SectionHeader } from "@/components/ui/section-header";
+import { useApprovals } from "@/hooks/useApprovals";
 
+import { ApprovalReviewPanel } from "../components/ApprovalReviewPanel";
 import { ExecutionHistory } from "../components/ExecutionHistory";
 import { ExecutionTimeline } from "../components/ExecutionTimeline";
 import { ExecutionProgress } from "../components/ExecutionProgress";
@@ -19,6 +21,12 @@ export function ExecutionsPage() {
   const { executions, selectedId, setSelectedId, isLoading, isError, stagesResult } =
     useExecutionsPage(id);
   const { running } = useInvestigationRun();
+  const selectedExecution = executions?.find((e) => e.id === selectedId);
+  const waitingForApproval =
+    selectedExecution?.status === "waiting_for_approval";
+  const approvalsResult = useApprovals(id, {
+    refetchWhileWaiting: waitingForApproval,
+  });
 
   // Loading state
   if (isLoading) {
@@ -60,8 +68,10 @@ export function ExecutionsPage() {
     );
   }
 
-  const selectedExecution = executions.find((e) => e.id === selectedId);
   const stages = stagesResult.data ?? [];
+  const selectedApproval = (approvalsResult.data ?? []).find(
+    (a) => selectedExecution && a.execution_id === selectedExecution.id,
+  );
 
   return (
     <div className="space-y-6">
@@ -89,6 +99,14 @@ export function ExecutionsPage() {
                 execution={selectedExecution}
                 stages={stages}
               />
+
+              {/* Human-in-the-loop approval review */}
+              {id && selectedApproval && (
+                <ApprovalReviewPanel
+                  investigationId={id}
+                  approval={selectedApproval}
+                />
+              )}
 
               {/* Metrics grid */}
               <ExecutionMetrics

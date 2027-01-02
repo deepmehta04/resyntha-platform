@@ -20,6 +20,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.contracts import (
+    ApprovalResumeDecision,
+    ApprovalReviewPayload,
     CitationVerificationOutput,
     EvidenceSufficiencyOutput,
     EvidenceSufficiencyStatus,
@@ -43,6 +45,7 @@ VALID_WORKFLOW_NODE_NAMES: frozenset[str] = frozenset(
         "discover_literature",
         "evaluate_sufficiency",
         "refine_queries",
+        "request_approval",
         "synthesize_research",
         "validate_citations",
         "persist_artifacts",
@@ -61,6 +64,7 @@ REQUIRED_WORKFLOW_STATE_KEYS: frozenset[str] = frozenset(
         "max_total_papers",
         "max_refinements",
         "refinement_iteration",
+        "human_approval_enabled",
         "plan",
         "pending_queries",
         "executed_queries",
@@ -70,6 +74,7 @@ REQUIRED_WORKFLOW_STATE_KEYS: frozenset[str] = frozenset(
         "validated_papers",
         "sufficiency",
         "refinement_history",
+        "approval_decision",
         "synthesis_evidence_ids",
         "synthesis",
         "citation_verification",
@@ -120,6 +125,7 @@ class CheckpointRecoveryDecision(StrEnum):
 
     START_FRESH = "start_fresh"
     RESUME_INCOMPLETE = "resume_incomplete"
+    PAUSE_FOR_APPROVAL = "pause_for_approval"
     RECONCILE_COMPLETED = "reconcile_completed"
 
 
@@ -158,6 +164,8 @@ class CheckpointInspectionResult:
     next_nodes: tuple[str, ...]
     pending_writes_count: int
     completed_state: dict[str, Any] | None
+    interrupt_id: str | None = None
+    interrupt_payload: dict[str, Any] | None = None
 
 
 def _raise_recovery_error(
@@ -361,6 +369,11 @@ def _validate_checkpoint_state(
             ):
                 raise ValueError(f"{opt_str_key} must be a string or None")
 
+        if not isinstance(channel_values["human_approval_enabled"], bool):
+            raise ValueError("human_approval_enabled must be a boolean")
+        if channel_values["approval_decision"] is not None:
+            ApprovalResumeDecision.model_validate(channel_values["approval_decision"])
+
         plan = (
             ResearchPlanOutput.model_validate(channel_values["plan"])
             if channel_values["plan"] is not None
@@ -448,6 +461,17 @@ def _validate_next_node_preconditions(
                 channel_values["plan"] is None or channel_values["sufficiency"] is None
             ):
                 raise ValueError("refine_queries requires plan and sufficiency")
+            if node == "request_approval":
+                suff_raw = channel_values["sufficiency"]
+                if suff_raw is None or channel_values["plan"] is None:
+                    raise ValueError("request_approval requires plan and sufficiency")
+                suff = EvidenceSufficiencyOutput.model_validate(suff_raw)
+                if (
+                    suff.sufficiency_status != EvidenceSufficiencyStatus.SUFFICIENT
+                    or not channel_values["paper_ids"]
+                    or not any(r.validation_status != "invalid" for r in refs)
+                ):
+                    raise ValueError("request_approval requires sufficient usable evidence")
             if node == "synthesize_research":
                 suff_raw = channel_values["sufficiency"]
                 if suff_raw is None or channel_values["plan"] is None:
@@ -616,6 +640,46 @@ async def inspect_checkpoint_for_recovery(
         )
 
     pending_writes_count = len(tup.pending_writes or ())
+    interrupts = tuple(getattr(snap, "interrupts", ()) or ())
+    if interrupts:
+        first_interrupt = interrupts[0]
+        raw_int_id = getattr(first_interrupt, "id", None)
+        raw_int_val = getattr(first_interrupt, "value", None)
+        if not isinstance(raw_int_id, str) or not raw_int_id.strip():
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                "Interrupted checkpoint is missing a valid interrupt_id",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
+        if not isinstance(raw_int_val, Mapping):
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                "Interrupted checkpoint payload must be a mapping",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            )
+        try:
+            ApprovalReviewPayload.model_validate(raw_int_val)
+        except ValidationError as exc:
+            raise _raise_recovery_error(
+                CheckpointFailureReason.MALFORMED,
+                f"Interrupted checkpoint review payload failed schema validation: {exc}",
+                identity=identity,
+                checkpoint_id=checkpoint_id,
+            ) from exc
+        if next_nodes:
+            _validate_next_node_preconditions(next_nodes, channel_values, identity, checkpoint_id)
+        return CheckpointInspectionResult(
+            decision=CheckpointRecoveryDecision.PAUSE_FOR_APPROVAL,
+            checkpoint_id=checkpoint_id,
+            next_nodes=next_nodes,
+            pending_writes_count=pending_writes_count,
+            completed_state=dict(channel_values),
+            interrupt_id=raw_int_id.strip(),
+            interrupt_payload=dict(raw_int_val),
+        )
+
     if next_nodes:
         _validate_next_node_preconditions(next_nodes, channel_values, identity, checkpoint_id)
         return CheckpointInspectionResult(

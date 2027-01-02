@@ -13,6 +13,9 @@ lives here.
 """
 
 # investigation
+# approval
+import app.modules.approval.domain.models  # noqa: F401
+
 # artifact
 import app.modules.artifact.domain.models  # noqa: F401
 

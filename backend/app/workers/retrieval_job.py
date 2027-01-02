@@ -21,11 +21,15 @@ import app.database.model_registry  # noqa: F401 — ensure all ORM models are l
 from app.cache import CacheService
 from app.cache.keys import all_investigation_pattern
 from app.config import get_settings
+from app.contracts import ApprovalResumeDecision
 from app.core.context import WorkerContext, clear_worker_context, set_worker_context
 from app.core.llm import ProviderFactory
 from app.core.llm.exceptions import LLMParsingError
 from app.database.session import SessionLocal, session_scope
 from app.modules.analysis.service.service import AnalysisService
+from app.modules.approval.domain.models import ApprovalStatus, OutboxStatus
+from app.modules.approval.repository.repository import ApprovalRepository
+from app.modules.approval.service.service import ApprovalService
 from app.modules.artifact.service.service import ArtifactService
 from app.modules.copilot.lifecycle.embedding import EmbeddingLifecycle
 from app.modules.execution.domain.models import (
@@ -93,6 +97,7 @@ _TERMINAL_EXECUTION_STATUSES = (
     ExecutionStatus.COMPLETED,
     ExecutionStatus.FAILED,
     ExecutionStatus.CANCELLED,
+    ExecutionStatus.REJECTED,
 )
 
 _TERMINAL_STAGE_STATUSES = (
@@ -198,6 +203,7 @@ def _finalize_execution(
     terminal_stage = {
         ExecutionStatus.FAILED: TimelineStage.FAILED,
         ExecutionStatus.CANCELLED: TimelineStage.CANCELLED,
+        ExecutionStatus.REJECTED: TimelineStage.REJECTED,
     }.get(status, TimelineStage.COMPLETED)
     session.add(
         InvestigationTimeline(
@@ -206,7 +212,7 @@ def _finalize_execution(
             stage=terminal_stage,
             status=(
                 TimelineStatus.FAILURE
-                if status == ExecutionStatus.FAILED
+                if status in (ExecutionStatus.FAILED, ExecutionStatus.REJECTED)
                 else TimelineStatus.SUCCESS
             ),
             message=message,
@@ -218,6 +224,7 @@ def _finalize_execution(
         investigation.status = {
             ExecutionStatus.FAILED: InvestigationStatus.FAILED,
             ExecutionStatus.CANCELLED: InvestigationStatus.CANCELLED,
+            ExecutionStatus.REJECTED: InvestigationStatus.REJECTED,
         }.get(status, InvestigationStatus.COMPLETED)
 
     session.commit()
@@ -405,18 +412,77 @@ async def retrieval_job(
     query: str,
     paper_limit: int = 10,
 ) -> None:
-    """Execute the retrieval pipeline inside an ARQ worker.
+    """Execute the retrieval pipeline inside an ARQ worker."""
+    return await _run_worker_execution(
+        ctx,
+        execution_id=uuid.UUID(str(execution_id)),
+        investigation_id=uuid.UUID(str(investigation_id)),
+        query=query,
+        paper_limit=paper_limit,
+        resume_approval_id=None,
+    )
 
-    Parameters are loaded from the database — never trust a frontend
-    payload to contain authoritative data beyond the initial query.
 
-    Retry policy (exponential backoff, max 3 retries)::
+async def resume_approved_execution_job(
+    ctx: dict,
+    execution_id: str | uuid.UUID,
+    approval_id: str | uuid.UUID,
+) -> None:
+    """Claim and resume a paused LangGraph execution after human approval."""
+    from app.metrics import get_metrics_service as _get_metrics
 
-        attempt 1 →  5s delay
-        attempt 2 → 10s delay
-        attempt 3 → 20s delay
-        attempt 4 → permanent FAILED
-    """
+    exec_uuid = uuid.UUID(str(execution_id))
+    app_uuid = uuid.UUID(str(approval_id))
+    _metrics = _get_metrics()
+
+    with session_scope() as lookup_db:
+        approval = ApprovalRepository(lookup_db).get_by_id(app_uuid)
+        execution = ExecutionRepository(lookup_db).get_by_id(exec_uuid)
+        if approval is None or execution is None:
+            logger.warning(
+                "approval_resume_missing_record",
+                execution_id=str(exec_uuid),
+                approval_id=str(app_uuid),
+            )
+            return None
+        if approval.execution_id != exec_uuid or approval.status != ApprovalStatus.APPROVED:
+            logger.warning(
+                "approval_resume_not_approved",
+                execution_id=str(exec_uuid),
+                approval_id=str(app_uuid),
+                approval_status=approval.status.value,
+            )
+            return None
+        inv_uuid = execution.investigation_id
+        meta = dict(execution._metadata or {})
+        raw_query = meta.get("query")
+        query = (
+            raw_query if isinstance(raw_query, str) and raw_query.strip() else "approved research"
+        )
+        raw_limit = meta.get("paper_limit", 10)
+        paper_limit = raw_limit if isinstance(raw_limit, int) and 1 <= raw_limit <= 100 else 10
+
+    await _run_worker_execution(
+        ctx,
+        execution_id=exec_uuid,
+        investigation_id=inv_uuid,
+        query=query,
+        paper_limit=paper_limit,
+        resume_approval_id=app_uuid,
+    )
+    return None
+
+
+async def _run_worker_execution(
+    ctx: dict,
+    *,
+    execution_id: uuid.UUID,
+    investigation_id: uuid.UUID,
+    query: str,
+    paper_limit: int = 10,
+    resume_approval_id: uuid.UUID | None = None,
+) -> None:
+    """Shared fenced worker execution loop supporting fresh start, recovery, and HITL resume."""
     from app.metrics import get_metrics_service as _get_metrics
 
     _metrics = _get_metrics()
@@ -434,7 +500,7 @@ async def retrieval_job(
         WorkerContext(
             execution_id=exec_id,
             investigation_id=inv_id,
-            stage="retrieval",
+            stage="approval_resume" if resume_approval_id else "retrieval",
         )
     )
 
@@ -443,6 +509,7 @@ async def retrieval_job(
         "retrieval_job_started",
         attempt=attempt,
         paper_limit=paper_limit,
+        is_approval_resume=resume_approval_id is not None,
     )
 
     session: Session = SessionLocal()
@@ -479,32 +546,92 @@ async def retrieval_job(
             )
             return None
 
-        # ── Reconcile a crash between pipeline finish and terminal-marking ──
-        reconciled = _reconcile_completed_pipeline(
-            session, stage_service, execution_id, investigation_id
-        )
-        if reconciled is not None:
-            if reconciled == "failed":
-                _metrics.worker_jobs_failed_total.inc()
-                _metrics.investigation_failed_total.inc()
-            else:
-                _metrics.worker_jobs_completed_total.inc()
-                _metrics.investigation_completed_total.inc()
+        if resume_approval_id is None and execution.status == ExecutionStatus.WAITING_FOR_APPROVAL:
+            logger.info(
+                "execution_waiting_for_approval_skip",
+                execution_id=exec_id,
+            )
             return None
+
+        # ── Reconcile a crash between pipeline finish and terminal-marking ──
+        if resume_approval_id is None:
+            reconciled = _reconcile_completed_pipeline(
+                session, stage_service, execution_id, investigation_id
+            )
+            if reconciled is not None:
+                if reconciled == "failed":
+                    _metrics.worker_jobs_failed_total.inc()
+                    _metrics.investigation_failed_total.inc()
+                else:
+                    _metrics.worker_jobs_completed_total.inc()
+                    _metrics.investigation_completed_total.inc()
+                return None
 
         # ── Atomic ownership claim (prevents concurrent workers) ─
         was_pending = execution.status == ExecutionStatus.PENDING
-        ownership = execution_service.claim_execution(
-            execution_id,
-            owner_token=owner_token,
-            lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
-        )
+        if resume_approval_id is not None:
+            ownership = execution_service.claim_execution_for_approval(
+                execution_id,
+                approval_id=resume_approval_id,
+                owner_token=owner_token,
+                lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
+            )
+        else:
+            ownership = execution_service.claim_execution(
+                execution_id,
+                owner_token=owner_token,
+                lease_ttl_seconds=settings.WORKER_LEASE_TTL_SECONDS,
+            )
         if ownership is None:
             logger.warning(
                 "execution_claim_skipped",
                 execution_id=exec_id,
+                is_approval_resume=resume_approval_id is not None,
             )
             return None
+
+        if resume_approval_id is not None:
+            logger.info(
+                "approval_resume_claimed",
+                execution_id=exec_id,
+                investigation_id=inv_id,
+                approval_id=str(resume_approval_id),
+                ownership_version=ownership.ownership_version,
+                attempt_number=ownership.attempt_number,
+            )
+
+        # Resolve ApprovalResumeDecision when already approved (resume or post-approval recovery)
+        resume_decision: ApprovalResumeDecision | None = None
+        approved_row_id: uuid.UUID | None = None
+        if resume_approval_id is not None or (
+            settings.RESEARCH_WORKFLOW_MODE == "agentic"
+            and settings.AGENTIC_CHECKPOINT_ENABLED
+            and settings.AGENTIC_HUMAN_APPROVAL_ENABLED
+            and not was_pending
+        ):
+            approval_repo = ApprovalRepository(session)
+            approved_row = (
+                approval_repo.get_by_id(resume_approval_id)
+                if resume_approval_id is not None
+                else approval_repo.get_latest_approved_for_execution(execution_id)
+            )
+            if approved_row is not None and approved_row.status == ApprovalStatus.APPROVED:
+                approved_row_id = approved_row.id
+                if approved_row.decision_payload:
+                    resume_decision = ApprovalResumeDecision.model_validate(
+                        approved_row.decision_payload
+                    )
+                else:
+                    decided_iso = (
+                        (approved_row.decided_at or datetime.now(UTC)).astimezone(UTC).isoformat()
+                    )
+                    resume_decision = ApprovalResumeDecision(
+                        approval_id=approved_row.id,
+                        decision="approved",  # type: ignore[arg-type]
+                        decided_by=approved_row.decided_by or "reviewer",
+                        decided_at=decided_iso,
+                        note=approved_row.decision_note,
+                    )
 
         # Bind ownership fence across all persistent services
         stage_service.set_ownership(ownership)
@@ -517,7 +644,14 @@ async def retrieval_job(
 
         investigation = InvestigationRepository(session).get_by_id(investigation_id)
 
-        if was_pending and ownership.attempt_number == 1:
+        if (
+            resume_approval_id is not None
+            and investigation is not None
+            and investigation.status == InvestigationStatus.WAITING_FOR_APPROVAL
+        ):
+            investigation.status = InvestigationStatus.GENERATING
+            session.commit()
+        elif was_pending and ownership.attempt_number == 1:
             if investigation is not None:
                 investigation.status = InvestigationStatus.RETRIEVING
             for event_data in [
@@ -625,6 +759,9 @@ async def retrieval_job(
                     fast_abort_check=_fast_abort_check,
                 )
 
+            human_approval_enabled = bool(
+                settings.AGENTIC_HUMAN_APPROVAL_ENABLED and checkpoint_enabled
+            )
             executor = AgenticWorkflowExecutor(agentic_deps, checkpointer=checkpointer)
             workflow_task = asyncio.create_task(
                 executor.run(
@@ -637,6 +774,8 @@ async def retrieval_job(
                     paper_limit=min(paper_limit, settings.AGENTIC_MAX_PAPERS_PER_ITERATION),
                     max_total_papers=settings.AGENTIC_MAX_TOTAL_PAPERS,
                     max_refinements=settings.AGENTIC_MAX_REFINEMENT_ITERATIONS,
+                    human_approval_enabled=human_approval_enabled,
+                    resume_decision=resume_decision,
                 )
             )
             done, pending = await asyncio.wait(
@@ -666,6 +805,7 @@ async def retrieval_job(
             agentic_meta = {
                 "workflow_mode": "agentic",
                 "checkpoint_enabled": checkpoint_enabled,
+                "human_approval_enabled": human_approval_enabled,
                 "thread_id": workflow_result.thread_id,
                 "checkpoint_ns": workflow_result.checkpoint_ns,
                 "recovery_decision": workflow_result.recovery_decision,
@@ -678,6 +818,54 @@ async def retrieval_job(
             }
 
             session = SessionLocal()
+            if workflow_result.terminal_outcome == WorkflowTerminalOutcome.WAITING_FOR_APPROVAL:
+                if resume_decision is not None:
+                    raise PipelineException(
+                        "Resumed execution unexpectedly paused again without consuming approval"
+                    )
+                ApprovalService(session).record_pending_approval_and_pause(
+                    execution_id=execution_id,
+                    investigation_id=investigation_id,
+                    interrupt_id=workflow_result.interrupt_id or f"interrupt:{exec_id}",
+                    checkpoint_id=workflow_result.interrupt_checkpoint_id,
+                    thread_id=workflow_result.thread_id or exec_id,
+                    requested_stage="synthesize_research",
+                    review_payload=workflow_result.approval_payload or {},
+                    extra_metadata=agentic_meta,
+                    ownership=ownership,
+                )
+                cache = CacheService()
+                deleted = await cache.delete_pattern(all_investigation_pattern(inv_id))
+                if deleted:
+                    _metrics.worker_cache_invalidations_total.inc(amount=deleted)
+                return None
+
+            if approved_row_id is not None:
+                ob = ApprovalRepository(session).get_outbox_for_approval(
+                    approved_row_id, for_update=True
+                )
+                if ob is not None and ob.status in (OutboxStatus.PENDING, OutboxStatus.DISPATCHED):
+                    ob.status = OutboxStatus.COMPLETED
+                    session.commit()
+
+            if workflow_result.terminal_outcome == WorkflowTerminalOutcome.REJECTED:
+                _finalize_execution(
+                    session,
+                    execution_id,
+                    investigation_id,
+                    ExecutionStatus.REJECTED,
+                    message=workflow_result.error_message or "Execution rejected by reviewer",
+                    extra_metadata={
+                        **agentic_meta,
+                        "failure_reason": (
+                            workflow_result.failure_reason or "human_approval_rejected"
+                        ),
+                        "error": workflow_result.error_message,
+                    },
+                    ownership=ownership,
+                )
+                return None
+
             if workflow_result.terminal_outcome in (
                 WorkflowTerminalOutcome.VALIDATION_FAILED,
                 WorkflowTerminalOutcome.FAILED,
@@ -731,6 +919,8 @@ async def retrieval_job(
             _metrics.worker_jobs_completed_total.inc()
             _metrics.investigation_completed_total.inc()
             _metrics.investigation_pipeline_duration_seconds.observe(elapsed)
+            if resume_approval_id is not None:
+                _metrics.approval_resume_total.inc(outcome="finished")
             return None
 
         # ── Legacy 9-stage deterministic pipeline ────────────────

@@ -13,6 +13,10 @@ from app.contracts.base import (
 )
 from app.contracts.registry import COMPONENT_BOUNDARIES, ComponentBoundarySpec
 from app.contracts.research import (
+    ApprovalDecisionKind,
+    ApprovalPaperSummary,
+    ApprovalResumeDecision,
+    ApprovalReviewPayload,
     CitationClaimInput,
     CitationVerificationInput,
     CitationVerificationOutput,
@@ -52,6 +56,10 @@ from app.contracts.research import (
 )
 
 __all__ = [
+    "ApprovalDecisionKind",
+    "ApprovalPaperSummary",
+    "ApprovalResumeDecision",
+    "ApprovalReviewPayload",
     "COMPONENT_BOUNDARIES",
     "CONTRACT_SCHEMA_VERSION",
     "CitationClaimInput",

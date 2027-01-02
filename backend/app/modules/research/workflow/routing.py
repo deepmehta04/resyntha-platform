@@ -4,13 +4,23 @@ from __future__ import annotations
 
 from typing import Literal
 
-from app.contracts import EvidenceSufficiencyOutput, EvidenceSufficiencyStatus
+from app.contracts import (
+    ApprovalDecisionKind,
+    ApprovalResumeDecision,
+    EvidenceSufficiencyOutput,
+    EvidenceSufficiencyStatus,
+)
 from app.modules.research.workflow.state import AgenticResearchState
 
 
 def route_after_sufficiency(
     state: AgenticResearchState,
-) -> Literal["refine_queries", "synthesize_research", "persist_artifacts"]:
+) -> Literal[
+    "refine_queries",
+    "request_approval",
+    "synthesize_research",
+    "persist_artifacts",
+]:
     """Determine the next node strictly from validated sufficiency state and bounds.
 
     Raises ``ValueError`` if ``state["sufficiency"]`` is missing or invalid so
@@ -30,6 +40,8 @@ def route_after_sufficiency(
         and assessment.usable_paper_count > 0
         and has_persisted_papers
     ):
+        if state.get("human_approval_enabled"):
+            return "request_approval"
         return "synthesize_research"
 
     if (
@@ -39,6 +51,19 @@ def route_after_sufficiency(
         return "refine_queries"
 
     return "persist_artifacts"
+
+
+def route_after_approval(
+    state: AgenticResearchState,
+) -> Literal["synthesize_research", "end"]:
+    """Proceed to synthesis only when a validated APPROVED resume decision exists."""
+    raw = state.get("approval_decision")
+    if raw is None:
+        return "end"
+    decision = ApprovalResumeDecision.model_validate(raw)
+    if decision.decision == ApprovalDecisionKind.APPROVED:
+        return "synthesize_research"
+    return "end"
 
 
 def route_after_refinement(

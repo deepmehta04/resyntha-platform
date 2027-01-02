@@ -11,6 +11,25 @@ vi.mock("@/hooks/useExecutions", () => ({
   useExecutionStages: vi.fn(),
 }));
 
+vi.mock("@/hooks/useApprovals", () => ({
+  useApprovals: vi.fn(() => ({
+    data: [],
+    isLoading: false,
+    isError: false,
+    error: null,
+  })),
+  useApproveExecution: vi.fn(() => ({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+  })),
+  useRejectExecution: vi.fn(() => ({
+    mutate: vi.fn(),
+    isPending: false,
+    error: null,
+  })),
+}));
+
 vi.mock("@/features/investigations/layout/InvestigationRunContext", () => ({
   useInvestigationRun: vi.fn(() => ({
     running: false,

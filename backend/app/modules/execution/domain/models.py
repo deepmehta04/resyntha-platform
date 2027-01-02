@@ -32,9 +32,11 @@ class ExecutionStatus(StrEnum):
 
     PENDING = "pending"
     RUNNING = "running"
+    WAITING_FOR_APPROVAL = "waiting_for_approval"
     FAILED = "failed"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
+    REJECTED = "rejected"
 
 
 class ExecutionStageStatus(StrEnum):
@@ -59,9 +61,10 @@ class Execution(Base):
             "uq_executions_active_per_investigation",
             "investigation_id",
             unique=True,
-            postgresql_where=text("status IN ('PENDING', 'RUNNING')"),
-            sqlite_where=text("status IN ('PENDING', 'RUNNING')"),
+            postgresql_where=text("status IN ('PENDING', 'RUNNING', 'WAITING_FOR_APPROVAL')"),
+            sqlite_where=text("status IN ('PENDING', 'RUNNING', 'WAITING_FOR_APPROVAL')"),
         ),
+        UniqueConstraint("id", "investigation_id", name="uq_executions_id_investigation"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

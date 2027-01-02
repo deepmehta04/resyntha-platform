@@ -11,8 +11,11 @@ describe("ExecutionStatusBadge", () => {
   it.each([
     ["pending", "Pending"],
     ["running", "Running"],
+    ["waiting_for_approval", "Awaiting Approval"],
     ["completed", "Completed"],
     ["failed", "Failed"],
+    ["cancelled", "Cancelled"],
+    ["rejected", "Rejected"],
   ] as [ExecutionStatus, string][])(
     "renders %s status with label %s",
     (status, label) => {
